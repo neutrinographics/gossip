@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/hlc.dart';
@@ -87,13 +88,63 @@ LogEntry _entry(int physicalMs, {int logical = 0, int payloadByte = 0}) {
 void main() {
   late InMemoryEntryRepository entryRepo;
   late MaterializationService service;
+  late StreamLocks locks;
   final channelId = ChannelId('ch1');
   final streamId = StreamId('s1');
 
   setUp(() {
     entryRepo = InMemoryEntryRepository();
-    service = MaterializationService(entryRepository: entryRepo);
+    locks = StreamLocks();
+    service = MaterializationService(entryRepository: entryRepo, locks: locks);
   });
+
+  group(
+    'MaterializationService first-use initialisation and the stream lock',
+    () {
+      test('a first-use initialisation waits for the stream lock', () async {
+        final materializer = CursorAwareMaterializer();
+        await service.register(channelId, streamId, materializer);
+        final release = Completer<void>();
+        final held = locks.withStream(
+          channelId,
+          streamId,
+          () => release.future,
+        );
+
+        final pending = service.getState<int>(channelId, streamId);
+        await pumpEventQueue();
+        expect(materializer.initialCallCount, 0);
+
+        release.complete();
+        await held;
+        expect(await pending, 100);
+        expect(materializer.initialCallCount, 1);
+      });
+
+      test(
+        'a first-use initialisation parked behind a disposal answers null',
+        () async {
+          final materializer = CursorAwareMaterializer();
+          await service.register(channelId, streamId, materializer);
+          final release = Completer<void>();
+          final held = locks.withStream(
+            channelId,
+            streamId,
+            () => release.future,
+          );
+
+          final pending = service.getState<int>(channelId, streamId);
+          await pumpEventQueue();
+          await service.disposeChannel(channelId);
+
+          release.complete();
+          await held;
+          expect(await pending, isNull);
+          expect(materializer.initialCallCount, 0);
+        },
+      );
+    },
+  );
 
   group('MaterializationService', () {
     group('register and getState basics', () {

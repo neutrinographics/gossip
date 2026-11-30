@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/hlc.dart';
@@ -57,7 +58,10 @@ void main() {
     test('concurrent getState calls initialize exactly once', () async {
       final repo = InMemoryEntryRepository();
       await repo.append(channelId, streamId, entryOf(1, 1000));
-      final service = MaterializationService(entryRepository: repo);
+      final service = MaterializationService(
+        entryRepository: repo,
+        locks: StreamLocks(),
+      );
       final mat = _GatedMaterializer()..gateInitial = Completer<void>();
       await service.register<int>(channelId, streamId, mat);
 
@@ -78,7 +82,10 @@ void main() {
         'state never regresses on the stream', () async {
       final repo = InMemoryEntryRepository();
       await repo.append(channelId, streamId, entryOf(1, 1000));
-      final service = MaterializationService(entryRepository: repo);
+      final service = MaterializationService(
+        entryRepository: repo,
+        locks: StreamLocks(),
+      );
       final mat = _GatedMaterializer()..gateFirstSave = Completer<void>();
       await service.register<int>(channelId, streamId, mat);
 
@@ -123,7 +130,10 @@ void main() {
   group('MaterializationService register', () {
     test('replacing a materializer closes the old state stream', () async {
       final repo = InMemoryEntryRepository();
-      final service = MaterializationService(entryRepository: repo);
+      final service = MaterializationService(
+        entryRepository: repo,
+        locks: StreamLocks(),
+      );
       final first = _GatedMaterializer();
       await service.register<int>(channelId, streamId, first);
 

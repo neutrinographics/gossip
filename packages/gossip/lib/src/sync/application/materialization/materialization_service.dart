@@ -6,6 +6,7 @@ import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/sync/application/materialization/fold_cursor.dart';
 import 'package:gossip/src/sync/application/materialization/materializer_state.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 
 /// Application service managing materialized state for event streams.
 ///
@@ -17,6 +18,7 @@ import 'package:gossip/src/sync/application/materialization/materializer_state.d
 /// are persisted via the [StateMaterializer.save] callback.
 class MaterializationService {
   final EntryRepository _entryRepository;
+  final StreamLocks _locks;
 
   final Map<(ChannelId, StreamId, Type), MaterializerState<dynamic>> _states =
       {};
@@ -33,8 +35,11 @@ class MaterializationService {
   /// value-based `==` would add.
   final KeyedTaskChain<MaterializerState<dynamic>> _ops = KeyedTaskChain();
 
-  MaterializationService({required EntryRepository entryRepository})
-    : _entryRepository = entryRepository;
+  MaterializationService({
+    required EntryRepository entryRepository,
+    required StreamLocks locks,
+  }) : _entryRepository = entryRepository,
+       _locks = locks;
 
   /// Registers a materializer for a (channel, stream, type) triple.
   ///
@@ -58,23 +63,35 @@ class MaterializationService {
 
   /// Returns the materialized state, initializing on first call.
   ///
-  /// Returns null if no materializer of type [T] is registered.
+  /// Returns null if no materializer of type [T] is registered, or if it was
+  /// disposed while this call waited for the stream lock.
+  ///
+  /// First-use initialisation takes the stream's lock itself, so it cannot
+  /// read a stream a removal is clearing; callers must not hold that stream's
+  /// lock around this call (the lock is not re-entrant).
   Future<T?> getState<T>(ChannelId channelId, StreamId streamId) async {
-    final matState = _states[(channelId, streamId, T)];
+    final key = (channelId, streamId, T);
+    final matState = _states[key];
     if (matState == null) return null;
-    final typed = matState as MaterializerState<T>;
+    final registered = matState as MaterializerState<T>;
+    if (registered.isInitialized) return registered.cachedState;
 
-    if (!typed.isInitialized) {
-      await _ops.enqueue(typed, () async {
-        // Re-check inside the chain: a queued-ahead operation may have
-        // initialized already.
-        if (!typed.isInitialized) {
-          await _initialize<T>(typed, channelId, streamId);
-        }
-      });
-    }
+    return _locks.withStream(channelId, streamId, () async {
+      // Look up again: the wait may have outlived this state — a disposal
+      // removed it, or a registration replaced it.
+      final current = _states[key] as MaterializerState<T>?;
+      if (current == null || current.disposed) return null;
 
-    return typed.cachedState;
+      if (!current.isInitialized) {
+        await _ops.enqueue(current, () async {
+          // A queued-ahead operation may have initialized already.
+          if (!current.isInitialized) {
+            await _initialize<T>(current, channelId, streamId);
+          }
+        });
+      }
+      return current.cachedState;
+    });
   }
 
   /// Returns the broadcast stream of state updates.

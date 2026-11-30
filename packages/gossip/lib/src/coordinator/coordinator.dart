@@ -261,8 +261,13 @@ class Coordinator {
     // assumption that channel aggregates are mutated in-place.
     final cachedChannelRepo = CachingChannelRepository(channelRepository);
 
+    // One holder for every path that mutates a stream: later services take
+    // this same instance so their spans exclude each other.
+    final streamLocks = StreamLocks();
+
     final materializationService = MaterializationService(
       entryRepository: entryRepository,
+      locks: streamLocks,
     );
 
     // Declared ahead of the services so their event callbacks can delegate

@@ -16,6 +16,10 @@ class MaterializerState<T> {
   FoldCursor? cursor;
   bool isInitialized = false;
 
+  /// True once [dispose] has run, so a caller parked on the stream lock can
+  /// tell that the state it looked up before waiting is gone.
+  bool disposed = false;
+
   final StreamController<T> _stateController = StreamController<T>.broadcast();
 
   MaterializerState(this.materializer);
@@ -30,6 +34,7 @@ class MaterializerState<T> {
   }
 
   Future<void> dispose() async {
+    disposed = true;
     await _stateController.close();
   }
 }
