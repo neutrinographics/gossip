@@ -45,6 +45,18 @@ import '../../support/snapshot_channel_repository.dart';
 /// removal cancelled while it waits on a fold destroys nothing; a removal
 /// cancelled after its wait still finishes destroying the channel; a
 /// registration attempted during a removal's wait does not survive it.
+///
+/// Kotlin pins with no Dart twin, because they pin `PullPlanner`'s per-stream
+/// step, and Dart plans its pulls in the engine's digest handling, which
+/// takes no stream lock (the spec puts the merge, not the plan, in a span):
+/// an authorship floor adoption racing removeChannel cannot outlive the
+/// clear; no stream of a digest keeps a mark across a removal that overtakes
+/// the plan; a pull's send is handed out with the stream's lock already
+/// released.
+///
+/// Kotlin's "concurrent appendEntry calls to one stream all succeed with
+/// distinct contiguous sequences" is twinned in
+/// `channel_service_append_race_test.dart`.
 void main() {
   final localNode = NodeId('local');
   final channelId = ChannelId('ch1');
@@ -305,6 +317,92 @@ void main() {
     ], reason: 'a channel that does not exist has nothing to forget');
   });
 
+  test('two concurrent member additions both survive', () async {
+    await service.createChannel(channelId);
+    final x = NodeId('member-x');
+    final y = NodeId('member-y');
+
+    final parked = channels.parkNext();
+    final first = service.addMember(channelId, x);
+    await parked.arrived;
+    final second = service.addMember(channelId, y);
+    await pumpEventQueue();
+
+    parked.release();
+    await Future.wait([first, second]);
+
+    expect(await service.getMembers(channelId), {localNode, x, y});
+  });
+
+  test('a repeat createStream writes nothing', () async {
+    await service.createChannel(channelId);
+    await service.createStream(channelId, streamId, const KeepAllRetention());
+    final before = channels.saveCount;
+
+    await service.createStream(channelId, streamId, const KeepAllRetention());
+
+    expect(
+      channels.saveCount,
+      before,
+      reason: 'nothing changed, so nothing is persisted',
+    );
+  });
+
+  test(
+    'concurrent membership changes publish in the order they were saved',
+    () async {
+      await service.createChannel(channelId);
+      final member = NodeId('contended-member');
+      events.clear();
+
+      final parked = channels.parkNext();
+      final adding = service.addMember(channelId, member);
+      await parked.arrived;
+      final removing = service.removeMember(channelId, member);
+      await pumpEventQueue();
+
+      parked.release();
+      await Future.wait([adding, removing]);
+
+      final published = events
+          .where((e) => e is MemberAdded || e is MemberRemoved)
+          .toList();
+      expect(published.map((e) => e.runtimeType), [MemberAdded, MemberRemoved]);
+      expect(
+        (await service.getMembers(channelId)).contains(member),
+        isFalse,
+        reason: 'the last event about the member agrees with the aggregate',
+      );
+    },
+  );
+
+  test('removeChannel excludes a concurrent append — it lands before the '
+      'clear or fails on the missing stream', () async {
+    await service.createChannel(channelId);
+    await service.createStream(channelId, streamId, const KeepAllRetention());
+    await service.appendEntry(channelId, streamId, bytes(1));
+
+    final parked = entries.parkNext(ParkableOperation.clearChannel);
+    final removal = service.removeChannel(channelId, forget: (_) {});
+    await parked.arrived;
+    final append = service.appendEntry(channelId, streamId, bytes(2));
+    // Room for the append to reach, and queue behind, the stream lock.
+    await pumpEventQueue();
+
+    parked.release();
+    await removal;
+    await expectLater(
+      append,
+      throwsA(isA<StateError>()),
+      reason: 'the append queued behind the removal and found its stream gone',
+    );
+    expect(
+      await inner.entryCount(channelId, streamId),
+      0,
+      reason: 'no entry survives, whichever side of the clear it landed on',
+    );
+  });
+
   group('a removal or a replacement awaits no state-stream listener', () {
     // A broadcast controller's close completes only once every subscriber has
     // taken its done event; a paused one, or an `await for` whose body waits
@@ -403,12 +501,16 @@ void main() {
     late GossipEngine engine;
     late List<String> merged;
     ParkedCall? parkNextMerge;
+    // The coordinator's merged-entries handler folds; most pins here only
+    // need to see what was merged.
+    var foldOnMerge = false;
 
     setUp(() async {
       realChannels = InMemoryChannelRepository();
       stalledRanges = StalledRangeRegistry();
       merged = [];
       parkNextMerge = null;
+      foldOnMerge = false;
       realService = ChannelService(
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
@@ -443,6 +545,14 @@ void main() {
           parkNextMerge = null;
           if (park != null) await park.park();
           merged.addAll(mergedEntries.map((e) => '${e.author}:${e.sequence}'));
+          if (foldOnMerge) {
+            await realService.foldMergedEntries(
+              channel,
+              stream,
+              mergedEntries,
+              containsOutOfOrderEntries: outOfOrder,
+            );
+          }
         },
       );
 
@@ -648,6 +758,95 @@ void main() {
         reason: 'the merge landed before the clear, which then took it',
       );
       expect(entries.applied, ['appendAll', 'clearChannel']);
+    });
+
+    test('an append and a merge to one stream do not interleave', () async {
+      entries.applied.clear();
+      final parked = entries.parkNext(ParkableOperation.appendAll);
+      final merge = engine.handleDeltaResponse(
+        DeltaResponse(
+          sender: peerId,
+          channelId: channelId,
+          streamId: streamId,
+          entries: [fromPeer(1)],
+        ),
+      );
+      await parked.arrived;
+
+      final append = realService.appendEntry(channelId, streamId, bytes(9));
+      await pumpEventQueue();
+      expect(
+        entries.applied,
+        isEmpty,
+        reason: 'the append must wait for the merge holding the stream',
+      );
+
+      parked.release();
+      await Future.wait([merge, append]);
+
+      expect(entries.applied, ['appendAll', 'append']);
+      expect(await inner.getAll(channelId, streamId), hasLength(2));
+    });
+
+    test('an inbound merge racing compactStream cannot fold onto a state '
+        'compaction has rebuilt', () async {
+      final compacted = StreamId('compacted');
+      await realService.createStream(
+        channelId,
+        compacted,
+        const CountBasedRetention(1),
+      );
+      await realService.registerMaterializer<int>(
+        channelId,
+        compacted,
+        _Counter(),
+      );
+      for (var i = 0; i < 3; i++) {
+        await realService.appendEntry(channelId, compacted, bytes(i));
+      }
+      foldOnMerge = true;
+
+      // Held between the compaction's read and its removal.
+      final parkedRemoval = entries.parkNext(ParkableOperation.removeEntries);
+      final compaction = realService.compactStream(channelId, compacted);
+      await parkedRemoval.arrived;
+      // Held at the merge's last step, so its fold can be made to land on
+      // the far side of the compaction's rebuild — the one interleaving that
+      // tells the two orders apart.
+      final parkedFold = parkNextMerge = ParkedCall();
+      final merge = engine.handleDeltaResponse(
+        DeltaResponse(
+          sender: peerId,
+          channelId: channelId,
+          streamId: compacted,
+          // Stamped after every local entry, so its fold is incremental:
+          // an out-of-order one would rebuild and hide the double count.
+          entries: [
+            LogEntry(
+              author: peerId,
+              sequence: 1,
+              timestamp: Hlc(DateTime.now().millisecondsSinceEpoch + 60000, 0),
+              payload: Uint8List.fromList([1]),
+            ),
+          ],
+        ),
+      );
+      // Room for the merge to run, or to queue behind the stream lock.
+      await pumpEventQueue();
+
+      parkedRemoval.release();
+      await compaction;
+      // The merge is past the lock and inside its fold: the interleaving
+      // this test is about exists only if it got this far.
+      await parkedFold.arrived;
+      parkedFold.release();
+      await merge;
+
+      expect(
+        await realService.getState<int>(channelId, compacted),
+        await inner.entryCount(channelId, compacted),
+        reason: 'the materialized state counts the log exactly once',
+      );
     });
   });
 }

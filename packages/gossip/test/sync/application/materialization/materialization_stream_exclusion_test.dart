@@ -22,6 +22,11 @@ import '../../../support/parking_entry_repository.dart';
 /// behaviour exists on one isolate. The materialization service keeps no
 /// chain of its own: a fold is ordered by the stream span its caller holds,
 /// so these pins drive it through those spans.
+///
+/// Kotlin's "concurrent foldEntries and reset do not produce corrupt state"
+/// is twinned by the rebuild pin below. Its "a quiesce cancelled part way
+/// leaves every state it had already claimed live" has no Dart twin: a Dart
+/// future cannot be cancelled, and the discard takes every state at once.
 void main() {
   final localNode = NodeId('local');
   final remote = NodeId('remote');
@@ -140,6 +145,85 @@ void main() {
     expect(await materialization.getState<int>(channelId, streamId), isNull);
   });
 
+  test('a disposal waits for an in-flight fold to save, and the fold after it '
+      'finds nothing', () async {
+    final saving = _SavingMaterializer();
+    await service.registerMaterializer<int>(channelId, streamId, saving);
+    final log = <String>[];
+    saving.onSave = () => log.add('save');
+
+    final parkedSave = saving.parkNextSave();
+    final append = service.appendEntry(
+      channelId,
+      streamId,
+      Uint8List.fromList([1]),
+    );
+    await parkedSave.arrived;
+    final removal = service
+        .removeChannel(channelId, forget: (_) {})
+        .then((_) => log.add('disposed'));
+    // Room for the removal to run, or to queue behind the stream lock.
+    await pumpEventQueue();
+    expect(log, isEmpty, reason: 'nothing has got past the parked save yet');
+
+    parkedSave.release();
+    await Future.wait([append, removal]);
+    expect(log, [
+      'save',
+      'disposed',
+    ], reason: 'the save lands, and only then does the state go');
+
+    await locks.withStream(
+      channelId,
+      streamId,
+      () => materialization.foldEntries(channelId, streamId, [fromRemote(2)]),
+    );
+    expect(log, [
+      'save',
+      'disposed',
+    ], reason: 'a fold arriving after the disposal finds no state to save');
+    expect(await materialization.getState<int>(channelId, streamId), isNull);
+  });
+
+  test(
+    'a materializer registered while a disposal waits is not disposed of',
+    () async {
+      final saving = _SavingMaterializer();
+      await service.registerMaterializer<int>(channelId, streamId, saving);
+      final parkedSave = saving.parkNextSave();
+      final append = service.appendEntry(
+        channelId,
+        streamId,
+        Uint8List.fromList([1]),
+      );
+      await parkedSave.arrived;
+      final removal = service.removeChannel(channelId, forget: (_) {});
+      await pumpEventQueue();
+
+      // Queues on the channel lock the removal holds, so it lands after the
+      // discard rather than being taken by it.
+      final registration = service.registerMaterializer<int>(
+        channelId,
+        streamId,
+        _SavingMaterializer(),
+      );
+
+      parkedSave.release();
+      await Future.wait([append, removal, registration]);
+      await service.createChannel(channelId);
+      await service.createStream(channelId, streamId, const KeepAllRetention());
+      await service.appendEntry(channelId, streamId, Uint8List.fromList([2]));
+
+      expect(
+        await service.getState<int>(channelId, streamId),
+        1,
+        reason:
+            'the materializer registered during the disposal is still there, '
+            'and folds the recreated stream',
+      );
+    },
+  );
+
   test('a state being discarded answers null even once initialised', () async {
     await materialization.register<int>(
       channelId,
@@ -193,6 +277,17 @@ class _SavingMaterializer extends StateMaterializer<int> {
   @override
   int fold(int state, LogEntry entry) => state + 1;
 
+  void Function()? onSave;
+  ParkedCall? _nextSave;
+
+  ParkedCall parkNextSave() => _nextSave = ParkedCall();
+
   @override
-  void save(int state, String cursor) => saves++;
+  Future<void> save(int state, String cursor) async {
+    final park = _nextSave;
+    _nextSave = null;
+    if (park != null) await park.park();
+    saves++;
+    onSave?.call();
+  }
 }

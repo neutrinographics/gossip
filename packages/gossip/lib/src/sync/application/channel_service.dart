@@ -364,6 +364,9 @@ class ChannelService {
     }
 
     operation(channel);
+    // Every state change on the aggregate raises an event, so no events
+    // means nothing changed and there is nothing to persist.
+    if (channel.uncommittedEvents.isEmpty) return const [];
     await _channelRepository.save(channel);
     // Drain rather than read — see createChannel.
     final events = channel.takeUncommittedEvents();
