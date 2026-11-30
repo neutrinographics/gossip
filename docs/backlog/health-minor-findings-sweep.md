@@ -74,6 +74,15 @@ unlucky inputs):
   or reach `ErrorCallback`). Kotlin keeps them all. Pre-existing; found in
   the stream-exclusion branch's review (2026-11-30). Report each failure,
   not just the first.
+- The coordinator's channel-map reloads are last-writer-wins: `start()`'s
+  second load, `createChannel`, `removeChannel` and `resume()` each list
+  the channels from the repository and hand the result to the engine's
+  `setChannels`. On a repository whose reads can complete out of order, an
+  older listing can land after a newer one and overwrite it, so the engine
+  forgets a channel just created or keeps one just removed until the next
+  reload. Pre-existing; found in the stream-exclusion branch's final review
+  (2026-11-30). Serialize the reloads, or drop a listing older than the one
+  already applied.
 
 **Hygiene** (the rest of the MIN-series and actionable observations):
 dead types and phantom events (MIN-4/5/6/7, OBS-9's vestigial API),

@@ -49,8 +49,10 @@ import 'package:gossip/src/coordinator/sync_state.dart';
 /// ## Threading Model
 ///
 /// **Important:** All [Coordinator] operations must run in the same Dart isolate.
-/// The library uses no locks or synchronization primitives. Accessing a
-/// coordinator from multiple isolates will cause data corruption.
+/// The library uses no thread synchronisation and no OS-level locks; the
+/// only locks it takes are its own in-isolate async ones, which order
+/// concurrent operations on one stream or channel. Accessing a coordinator
+/// from multiple isolates will cause data corruption.
 ///
 /// ## Network Synchronization
 ///
