@@ -5,6 +5,7 @@ import 'package:gossip/src/shared/domain/value_objects/hlc.dart';
 import 'package:gossip/src/shared/domain/value_objects/node_id.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_time_port.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -18,6 +19,7 @@ void main() {
         nodeId: localNode,
       );
       final service = ChannelService(
+        locks: StreamLocks(),
         localNode: localNode,
         localNodeRepository: localNodeRepository,
         hlcClock: clock,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:test/test.dart';
 import 'package:gossip/src/shared/domain/errors/sync_error.dart';
 import 'package:gossip/src/shared/domain/value_objects/node_id.dart';
@@ -206,6 +207,7 @@ void main() {
 
       final errors = <SyncError>[];
       final service = ChannelService(
+        locks: StreamLocks(),
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
         channelRepository: null, // No repository
@@ -231,6 +233,7 @@ void main() {
 
         final errors = <SyncError>[];
         final service = ChannelService(
+          locks: StreamLocks(),
           localNode: localNode,
           localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
           channelRepository: null,
@@ -261,6 +264,7 @@ void main() {
 
         final errors = <SyncError>[];
         final service = ChannelService(
+          locks: StreamLocks(),
           localNode: localNode,
           localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
           channelRepository: null,

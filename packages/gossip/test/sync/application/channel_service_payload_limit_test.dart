@@ -10,6 +10,7 @@ import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_channel_repository.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_entry_repository.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -24,6 +25,7 @@ void main() {
       entryRepository = InMemoryEntryRepository();
       errors = <SyncError>[];
       service = ChannelService(
+        locks: StreamLocks(),
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
         entryRepository: entryRepository,
@@ -65,6 +67,7 @@ void main() {
       );
       await channelRepo.save(channel);
       final serviceWithStream = ChannelService(
+        locks: StreamLocks(),
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
         channelRepository: channelRepo,

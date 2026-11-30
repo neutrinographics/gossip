@@ -81,14 +81,16 @@ void main() {
       localNode = NodeId('node1');
       channelRepo = InMemoryChannelRepository();
       entryRepo = InMemoryEntryRepository();
+      final locks = StreamLocks();
       channelService = ChannelService(
+        locks: locks,
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
         channelRepository: channelRepo,
         entryRepository: entryRepo,
         materializationService: MaterializationService(
           entryRepository: entryRepo,
-          locks: StreamLocks(),
+          locks: locks,
         ),
       );
 

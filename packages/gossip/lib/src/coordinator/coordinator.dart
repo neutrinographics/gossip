@@ -276,6 +276,7 @@ class Coordinator {
     late final Coordinator coordinator;
 
     final channelService = ChannelService(
+      locks: streamLocks,
       localNode: localNode,
       hlcClock: hlcClock,
       channelRepository: cachedChannelRepo,

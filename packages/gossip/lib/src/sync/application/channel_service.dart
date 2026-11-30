@@ -17,9 +17,9 @@ import 'package:gossip/src/sync/domain/interfaces/entry_repository.dart';
 import 'package:gossip/src/shared/domain/interfaces/local_node_repository.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
 import 'package:gossip/src/sync/domain/services/hlc_clock.dart';
-import 'package:gossip/src/shared/domain/services/keyed_task_chain.dart';
 import 'package:gossip/src/shared/domain/value_objects/version_vector.dart';
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 
 /// Application service orchestrating channel and stream operations.
 ///
@@ -98,6 +98,8 @@ class ChannelService {
   /// Dedicated service for materializer orchestration.
   final MaterializationService? _materializationService;
 
+  final StreamLocks _locks;
+
   ChannelService({
     required this.localNode,
     required LocalNodeRepository localNodeRepository,
@@ -105,6 +107,7 @@ class ChannelService {
     ChannelRepository? channelRepository,
     EntryRepository? entryRepository,
     MaterializationService? materializationService,
+    required StreamLocks locks,
     this.maxPayloadBytes,
     this.onError,
     this.onEvent,
@@ -112,7 +115,8 @@ class ChannelService {
        _channelRepository = channelRepository,
        _entryRepository = entryRepository,
        _localNodeRepository = localNodeRepository,
-       _materializationService = materializationService;
+       _materializationService = materializationService,
+       _locks = locks;
 
   bool _disposed = false;
 
@@ -145,7 +149,10 @@ class ChannelService {
   /// Used when: Local node discovers or creates a new channel.
   ///
   /// Returns: List of domain events emitted during creation (e.g., [ChannelCreated]).
-  Future<List<DomainEvent>> createChannel(ChannelId channelId) async {
+  Future<List<DomainEvent>> createChannel(ChannelId channelId) =>
+      _locks.withChannel(channelId, () => _createChannelUnlocked(channelId));
+
+  Future<List<DomainEvent>> _createChannelUnlocked(ChannelId channelId) async {
     if (_channelRepository != null &&
         await _channelRepository.findById(channelId) != null) {
       return const [];
@@ -285,6 +292,14 @@ class ChannelService {
   Future<List<DomainEvent>> _withChannel(
     ChannelId channelId,
     void Function(ChannelAggregate) operation,
+  ) => _locks.withChannel(
+    channelId,
+    () => _withChannelUnlocked(channelId, operation),
+  );
+
+  Future<List<DomainEvent>> _withChannelUnlocked(
+    ChannelId channelId,
+    void Function(ChannelAggregate) operation,
   ) async {
     if (_channelRepository == null) {
       _emitError(
@@ -359,9 +374,9 @@ class ChannelService {
       );
     }
 
-    final key = (channelId, streamId);
-    return _appendChain.enqueue(
-      key,
+    return _locks.withStream(
+      channelId,
+      streamId,
       () => _appendEntryNow(channelId, streamId, payload),
     );
   }
@@ -372,7 +387,6 @@ class ChannelService {
   /// sequence and storing the entry, so unserialized concurrent appends
   /// would allocate colliding sequence numbers — this chain is what
   /// guarantees the serialization [appendEntry] promises.
-  final KeyedTaskChain<(ChannelId, StreamId)> _appendChain = KeyedTaskChain();
 
   Future<void> _appendEntryNow(
     ChannelId channelId,
@@ -532,7 +546,11 @@ class ChannelService {
     StreamId streamId,
     StateMaterializer<T> materializer,
   ) async {
-    await _materializationService?.register(channelId, streamId, materializer);
+    await _locks.withChannel(
+      channelId,
+      () async =>
+          _materializationService?.register(channelId, streamId, materializer),
+    );
   }
 
   /// Computes the materialized state for a stream.
@@ -588,7 +606,17 @@ class ChannelService {
   /// can be registered against a stream id before the stream exists (see
   /// [registerMaterializer]), so "nothing registered" isn't a reliable
   /// signal that there's nothing to rebuild.
-  Future<void> resetState(ChannelId channelId, StreamId streamId) async {
+  Future<void> resetState(ChannelId channelId, StreamId streamId) =>
+      _locks.withStream(
+        channelId,
+        streamId,
+        () => _resetStateUnlocked(channelId, streamId),
+      );
+
+  Future<void> _resetStateUnlocked(
+    ChannelId channelId,
+    StreamId streamId,
+  ) async {
     if (_materializationService == null) return;
 
     final streamExists = await hasStream(channelId, streamId);
@@ -604,6 +632,16 @@ class ChannelService {
   ///
   /// Used when: Applying retention policies to reclaim storage.
   Future<void> removeEntries(
+    ChannelId channelId,
+    StreamId streamId,
+    List<LogEntryId> ids,
+  ) => _locks.withStream(
+    channelId,
+    streamId,
+    () => _removeEntriesUnlocked(channelId, streamId, ids),
+  );
+
+  Future<void> _removeEntriesUnlocked(
     ChannelId channelId,
     StreamId streamId,
     List<LogEntryId> ids,
@@ -646,6 +684,20 @@ class ChannelService {
     ChannelId channelId,
     StreamId streamId, {
     bool resetMaterializers = true,
+  }) => _locks.withStream(
+    channelId,
+    streamId,
+    () => _compactStreamUnlocked(
+      channelId,
+      streamId,
+      resetMaterializers: resetMaterializers,
+    ),
+  );
+
+  Future<CompactionResult?> _compactStreamUnlocked(
+    ChannelId channelId,
+    StreamId streamId, {
+    required bool resetMaterializers,
   }) async {
     if (_entryRepository == null) return null;
 
@@ -661,11 +713,15 @@ class ChannelService {
     final toPrune = entries.where((e) => !survivorIds.contains(e.id)).toList();
     if (toPrune.isEmpty) return null;
 
-    await removeEntries(channelId, streamId, toPrune.map((e) => e.id).toList());
+    await _removeEntriesUnlocked(
+      channelId,
+      streamId,
+      toPrune.map((e) => e.id).toList(),
+    );
     final baseVersion = await getVersionVector(channelId, streamId);
 
     if (resetMaterializers) {
-      await resetState(channelId, streamId);
+      await _resetStateUnlocked(channelId, streamId);
     }
 
     final result = CompactionResult(

@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:test/test.dart';
 import 'package:gossip/src/sync/application/channel_service.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
@@ -26,6 +27,7 @@ void main() {
       entryRepo = InMemoryEntryRepository();
       errors = <SyncError>[];
       service = ChannelService(
+        locks: StreamLocks(),
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
         channelRepository: channelRepo,
@@ -137,6 +139,7 @@ void main() {
         // branch itself, so it deliberately does not use the hoisted
         // `service` (which always has a channelRepository).
         final bareService = ChannelService(
+          locks: StreamLocks(),
           localNode: localNode,
           localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
           channelRepository: null,

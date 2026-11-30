@@ -12,6 +12,7 @@ import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_channel_repository.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_entry_repository.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:test/test.dart';
 
 /// A retention policy with a bug — the RetentionPolicy interface is public,
@@ -37,6 +38,7 @@ void main() {
     final errors = <SyncError>[];
 
     final service = ChannelService(
+      locks: StreamLocks(),
       localNode: localNode,
       localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
       channelRepository: channelRepo,
