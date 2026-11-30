@@ -10,9 +10,7 @@ import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository
 import 'package:gossip/src/sync/application/channel_service.dart';
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
 import 'package:gossip/src/sync/application/stream_locks.dart';
-import 'package:gossip/src/sync/domain/aggregates/channel_aggregate.dart';
 import 'package:gossip/src/sync/domain/events/sync_events.dart';
-import 'package:gossip/src/sync/domain/interfaces/channel_repository.dart';
 import 'package:gossip/src/sync/domain/interfaces/retention_policy.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_entry_repository.dart';
