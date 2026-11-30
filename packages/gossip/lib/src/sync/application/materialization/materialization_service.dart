@@ -32,20 +32,20 @@ class MaterializationService {
   ///
   /// Multiple materializers with different state types can coexist on the
   /// same stream. Registering a materializer with the same state type
-  /// replaces (and disposes) the previous one — awaited, so its stream
-  /// listeners get onDone and a dispose failure surfaces to the caller.
+  /// replaces the previous one, which is disposed at once.
+  ///
+  /// Returns the replaced state's closing (see [MaterializerState.dispose]);
+  /// a caller holding a lock must not await it, and owes its failure a
+  /// report.
   Future<void> register<T>(
     ChannelId channelId,
     StreamId streamId,
     StateMaterializer<T> materializer,
-  ) async {
+  ) {
     final key = (channelId, streamId, T);
-    // Insert synchronously (callers may not await), then dispose the
-    // replaced state — awaited so its listeners get onDone and a dispose
-    // failure surfaces here rather than as an unhandled async error.
     final previous = _states[key];
     _states[key] = MaterializerState<T>(materializer);
-    await previous?.dispose();
+    return previous?.dispose() ?? Future<void>.value();
   }
 
   /// Returns the materialized state, initializing on first call.
@@ -134,15 +134,19 @@ class MaterializationService {
     await Future.wait(tasks);
   }
 
-  /// Disposes all materializer state for a channel.
-  Future<void> disposeChannel(ChannelId channelId) async {
-    final keysToRemove = _states.keys
-        .where((key) => key.$1 == channelId)
-        .toList();
-    for (final key in keysToRemove) {
-      await _states[key]?.dispose();
-      _states.remove(key);
-    }
+  /// Discards every materializer state of a channel at once, so a read or
+  /// fold that runs after this call finds none — the counterpart of
+  /// Kotlin's `discard`, a plain map removal.
+  ///
+  /// Returns the closing of their state streams (see
+  /// [MaterializerState.dispose]); a removal holds the channel's and its
+  /// streams' locks around this call, so it must not await that closing,
+  /// and owes its failure a report.
+  Future<void> discardChannel(ChannelId channelId) {
+    final keys = _states.keys.where((key) => key.$1 == channelId).toList();
+    return Future.wait([
+      for (final key in keys) _states.remove(key)!.dispose(),
+    ]);
   }
 
   /// Disposes all materializer state.

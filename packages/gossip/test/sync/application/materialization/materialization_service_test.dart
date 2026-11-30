@@ -135,7 +135,7 @@ void main() {
 
           final pending = service.getState<int>(channelId, streamId);
           await pumpEventQueue();
-          await service.disposeChannel(channelId);
+          await service.discardChannel(channelId);
 
           release.complete();
           await held;
@@ -515,11 +515,11 @@ void main() {
         expect(author, equals('node'));
       });
 
-      test('disposeChannel disposes all types for the channel', () async {
+      test('discardChannel discards all types for the channel', () async {
         service.register(channelId, streamId, CountMaterializer());
         service.register(channelId, streamId, LastAuthorMaterializer());
 
-        await service.disposeChannel(channelId);
+        await service.discardChannel(channelId);
 
         expect(service.getStateStream<int>(channelId, streamId), isNull);
         expect(service.getStateStream<String>(channelId, streamId), isNull);
@@ -527,11 +527,11 @@ void main() {
     });
 
     group('dispose', () {
-      test('disposeChannel closes stream controllers for channel', () async {
+      test('discardChannel closes stream controllers for channel', () async {
         service.register(channelId, streamId, CountMaterializer());
         final stream = service.getStateStream<int>(channelId, streamId)!;
 
-        await service.disposeChannel(channelId);
+        await service.discardChannel(channelId);
 
         // After disposal, getStateStream returns null (entry removed)
         expect(service.getStateStream<int>(channelId, streamId), isNull);
@@ -542,12 +542,12 @@ void main() {
         await completer.future;
       });
 
-      test('disposeChannel does not affect other channels', () async {
+      test('discardChannel does not affect other channels', () async {
         final otherChannelId = ChannelId('ch2');
         service.register(channelId, streamId, CountMaterializer());
         service.register(otherChannelId, streamId, CountMaterializer());
 
-        await service.disposeChannel(channelId);
+        await service.discardChannel(channelId);
 
         expect(service.getStateStream<int>(channelId, streamId), isNull);
         expect(

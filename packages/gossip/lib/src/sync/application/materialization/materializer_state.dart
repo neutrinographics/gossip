@@ -33,8 +33,15 @@ class MaterializerState<T> {
     }
   }
 
-  Future<void> dispose() async {
+  /// Marks this state disposed at once and starts closing its state stream,
+  /// returning that close.
+  ///
+  /// The close completes only once every subscriber has taken its done
+  /// event, which a paused subscription, or an `await for` whose body waits
+  /// on this stream's lock, never does — so a caller holding a lock must not
+  /// await it.
+  Future<void> dispose() {
     disposed = true;
-    await _stateController.close();
+    return _stateController.close();
   }
 }

@@ -211,8 +211,11 @@ class ChannelService {
   /// because a caller that keeps per-channel state of its own has to say
   /// so; one that keeps none passes an empty function.
   ///
-  /// The materializers are disposed first, so a read or fold that queued
-  /// behind this span finds no state; the event's stamp is taken where it is
+  /// The materializers are discarded first, so a read or fold that queued
+  /// behind this span finds no state. Their state streams are left to close
+  /// on their own rather than awaited: a close waits for every subscriber
+  /// to take done, and one that is paused, or waiting on a lock this span
+  /// holds, never would. The event's stamp is taken where it is
   /// emitted, inside the span, so it reads as the moment the channel was
   /// actually gone.
   Future<bool> removeChannel(
@@ -235,7 +238,10 @@ class ChannelService {
       final channel = await channelRepository.findById(channelId);
       if (channel == null) return false;
       await _locks.withStreams(channelId, channel.streamIds, () async {
-        await _materializationService?.disposeChannel(channelId);
+        _reportClosingFailure(
+          channelId,
+          _materializationService?.discardChannel(channelId),
+        );
         await _entryRepository?.clearChannel(channelId);
         await channelRepository.delete(channelId);
         forget(channelId);
@@ -573,11 +579,32 @@ class ChannelService {
     StreamId streamId,
     StateMaterializer<T> materializer,
   ) async {
-    await _locks.withChannel(
-      channelId,
-      () async =>
-          _materializationService?.register(channelId, streamId, materializer),
-    );
+    await _locks.withChannel(channelId, () async {
+      _reportClosingFailure(
+        channelId,
+        _materializationService?.register(channelId, streamId, materializer),
+      );
+    });
+  }
+
+  /// A replaced or discarded state's stream closes only once each of its
+  /// subscribers has taken done, which a paused or lock-waiting subscriber
+  /// never does; awaited under the locks, that would wedge the channel id
+  /// for good. So the closing is left to finish on its own, and only its
+  /// failure is reported.
+  void _reportClosingFailure(ChannelId channelId, Future<void>? closing) {
+    closing?.catchError((Object error) {
+      _emitError(
+        ChannelSyncError(
+          channelId,
+          SyncErrorType.storageFailure,
+          'Materializer state stream failed to close for channel '
+          '$channelId: $error',
+          occurredAt: DateTime.now(),
+          cause: error,
+        ),
+      );
+    });
   }
 
   /// Computes the materialized state for a stream.

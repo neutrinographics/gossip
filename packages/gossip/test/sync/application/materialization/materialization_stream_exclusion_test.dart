@@ -73,6 +73,9 @@ void main() {
 
     // The merge's span, simulated: it stores a remote entry that sorts
     // before the tail and rebuilds, and foldEntries takes no lock of its own.
+    // The span is held by hand around the repository and the fold rather
+    // than around appendEntry, which takes this stream's lock itself and,
+    // inside a held span, would wait on itself (the lock is not re-entrant).
     final rebuild = payloads.parkNextReset();
     final merge = locks.withStream(channelId, streamId, () async {
       await entries.appendAll(channelId, streamId, [fromRemote(1)]);
@@ -137,7 +140,7 @@ void main() {
     expect(await materialization.getState<int>(channelId, streamId), isNull);
   });
 
-  test('a state being disposed answers null even once initialised', () async {
+  test('a state being discarded answers null even once initialised', () async {
     await materialization.register<int>(
       channelId,
       streamId,
@@ -146,9 +149,9 @@ void main() {
     await service.appendEntry(channelId, streamId, Uint8List.fromList([1]));
     expect(await materialization.getState<int>(channelId, streamId), 1);
 
-    // Not awaited: the state is marked disposed and its stream is closing,
-    // but it has not left the registry yet.
-    final disposal = materialization.disposeChannel(channelId);
+    // Not awaited: the discard takes effect at once, while the state's
+    // stream may still be closing.
+    final disposal = materialization.discardChannel(channelId);
     final read = materialization.getState<int>(channelId, streamId);
     await disposal;
 

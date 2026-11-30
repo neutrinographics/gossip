@@ -305,6 +305,96 @@ void main() {
     ], reason: 'a channel that does not exist has nothing to forget');
   });
 
+  group('a removal or a replacement awaits no state-stream listener', () {
+    // A broadcast controller's close completes only once every subscriber has
+    // taken its done event; a paused one, or an `await for` whose body waits
+    // on this stream's lock, never does. Awaited under the locks, either
+    // wedges the channel id for good.
+    const bound = Duration(seconds: 2);
+
+    Future<Stream<int>> countedStream() async {
+      await service.createChannel(channelId);
+      await service.createStream(channelId, streamId, const KeepAllRetention());
+      await service.registerMaterializer<int>(channelId, streamId, _Counter());
+      await service.getState<int>(channelId, streamId);
+      return service.getStateStream<int>(channelId, streamId)!;
+    }
+
+    test('removeChannel completes and releases its locks while a state '
+        'subscriber is paused', () async {
+      final subscription = (await countedStream()).listen((_) {});
+      subscription.pause();
+
+      expect(
+        await service.removeChannel(channelId, forget: (_) {}).timeout(bound),
+        isTrue,
+      );
+      await locks.withChannel(channelId, () async {}).timeout(bound);
+      await locks.withStream(channelId, streamId, () async {}).timeout(bound);
+      expect(
+        await service.getState<int>(channelId, streamId),
+        isNull,
+        reason: 'the removed state answers nothing',
+      );
+      await subscription.cancel();
+    });
+
+    test('removeChannel completes while an await-for listener appends to the '
+        'same stream, and the id stays usable', () async {
+      final states = await countedStream();
+      final appendQueued = Completer<void>();
+      final listenerAppends = <Object>[];
+      final listening = () async {
+        await for (final _ in states) {
+          if (listenerAppends.isNotEmpty) continue;
+          // Held until the removal holds the stream, so this append queues
+          // behind it while the listener has not taken its done event.
+          await appendQueued.future;
+          try {
+            await service.appendEntry(channelId, streamId, bytes(7));
+            listenerAppends.add('appended');
+          } catch (e) {
+            listenerAppends.add(e);
+          }
+        }
+      }();
+
+      await service.appendEntry(channelId, streamId, bytes(1));
+      final removal = service.removeChannel(channelId, forget: (_) {});
+      await pumpEventQueue();
+      appendQueued.complete();
+
+      expect(await removal.timeout(bound), isTrue);
+      await listening.timeout(bound);
+
+      expect(
+        listenerAppends.whereType<StateError>(),
+        isNotEmpty,
+        reason: 'an append queued behind the removal finds its stream gone',
+      );
+
+      await service.createChannel(channelId).timeout(bound);
+      await service
+          .createStream(channelId, streamId, const KeepAllRetention())
+          .timeout(bound);
+      await service.appendEntry(channelId, streamId, bytes(2)).timeout(bound);
+      expect(await inner.getAll(channelId, streamId), hasLength(1));
+    });
+
+    test('registering a replacement completes while a paused subscriber '
+        'holds the previous state stream', () async {
+      final subscription = (await countedStream()).listen((_) {});
+      subscription.pause();
+
+      await service
+          .registerMaterializer<int>(channelId, streamId, _Counter())
+          .timeout(bound);
+      await locks.withChannel(channelId, () async {}).timeout(bound);
+      expect(await service.getState<int>(channelId, streamId), 0);
+      await subscription.cancel();
+    });
+  });
+
   group('against the engine, over the real channel repository', () {
     final peerId = NodeId('peer');
     late InMemoryChannelRepository realChannels;
