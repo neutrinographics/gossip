@@ -18,6 +18,8 @@ import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/version_vector.dart';
 import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 import 'package:gossip/src/sync/domain/aggregates/channel_aggregate.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
+import 'package:gossip/src/sync/domain/interfaces/channel_repository.dart';
 import 'package:gossip/src/sync/domain/interfaces/entry_repository.dart';
 import 'package:gossip/src/shared/domain/interfaces/time_port.dart';
 import 'package:gossip/src/shared/domain/interfaces/message_port.dart';
@@ -321,6 +323,8 @@ class GossipEngine {
     required this.localNode,
     required this.peerDirectory,
     required this.entryRepository,
+    required ChannelRepository channelRepository,
+    required StreamLocks locks,
     required this.timePort,
     required this.messagePort,
     this.onError,
@@ -346,6 +350,8 @@ class GossipEngine {
     // initializer list and the body.
     _merger = DeltaMerger(
       entryRepository: entryRepository,
+      channelRepository: channelRepository,
+      locks: locks,
       hlcClock: _hlcClock,
       localNodeRepository: _localNodeRepository,
       onEntriesMerged: onEntriesMerged,

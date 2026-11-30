@@ -36,6 +36,8 @@ import 'package:gossip/src/sync/infrastructure/sync_message_codec.dart';
 import 'package:gossip/src/shared/domain/value_objects/wire_version.dart';
 
 import '../../support/pump.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
+import '../../support/streams_exist_channel_repository.dart';
 
 /// A peer node managed by the gossip engine test harness.
 class GossipTestPeer {
@@ -156,6 +158,8 @@ class GossipEngineTestHarness {
     }
 
     final engine = GossipEngine(
+      channelRepository: StreamsExistChannelRepository(),
+      locks: StreamLocks(),
       codec: codec,
       localNode: localNode,
       peerDirectory: MembershipPeerDirectory(peerRegistry),
@@ -225,6 +229,8 @@ class GossipEngineTestHarness {
   }) {
     final bus = InMemoryMessageBus();
     return GossipEngine(
+      channelRepository: StreamsExistChannelRepository(),
+      locks: StreamLocks(),
       codec: SyncMessageCodec(wireVersion: wireVersion),
       localNode: localNode,
       peerDirectory: MembershipPeerDirectory(peerRegistry),

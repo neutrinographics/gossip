@@ -3,13 +3,14 @@ import 'dart:async';
 import 'package:gossip/src/shared/domain/errors/sync_error.dart';
 import 'package:gossip/src/shared/domain/interfaces/time_port.dart';
 import 'package:gossip/src/shared/domain/interfaces/local_node_repository.dart';
-import 'package:gossip/src/shared/domain/services/keyed_task_chain.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 import 'package:gossip/src/shared/domain/value_objects/log_level.dart';
 import 'package:gossip/src/shared/domain/value_objects/node_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/version_vector.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
+import 'package:gossip/src/sync/domain/interfaces/channel_repository.dart';
 import 'package:gossip/src/sync/domain/interfaces/entry_repository.dart';
 import 'package:gossip/src/sync/domain/entities/pull_request.dart';
 import 'package:gossip/src/sync/domain/messages/delta_response.dart';
@@ -42,10 +43,10 @@ import 'package:gossip/src/sync/domain/value_objects/answered_pull.dart';
 ///   the batch counter and news flag reflect a merge before any downstream
 ///   listener is notified of it.
 /// - `onContinuationIssued` must fire synchronously, still inside the
-///   chained merge task, before the continuation is returned — it is handed
+///   stream's merge span, before the continuation is returned — it is handed
 ///   what the continuation asks from and what it is for, and answers with
 ///   the request the engine issued. Recording a request in flight from
-///   outside the chain would add a Future-chaining hop that a concurrently
+///   outside the span would add a Future-chaining hop that a concurrently
 ///   in-flight message for the same stream could interleave into.
 ///
 /// The continuation itself is returned, never sent: transmission is the
@@ -54,6 +55,8 @@ import 'package:gossip/src/sync/domain/value_objects/answered_pull.dart';
 class DeltaMerger {
   DeltaMerger({
     required EntryRepository entryRepository,
+    required ChannelRepository channelRepository,
+    required StreamLocks locks,
     HlcClock? hlcClock,
     required LocalNodeRepository localNodeRepository,
     EntriesMergedCallback? onEntriesMerged,
@@ -64,6 +67,8 @@ class DeltaMerger {
     required StalledRangeRegistry stalledRanges,
     required TimePort timePort,
   }) : _entryRepository = entryRepository,
+       _channelRepository = channelRepository,
+       _locks = locks,
        _hlcClock = hlcClock,
        _localNodeRepository = localNodeRepository,
        _onEntriesMerged = onEntriesMerged,
@@ -75,6 +80,8 @@ class DeltaMerger {
        _timePort = timePort;
 
   final EntryRepository _entryRepository;
+  final ChannelRepository _channelRepository;
+  final StreamLocks _locks;
   final HlcClock? _hlcClock;
   final LocalNodeRepository _localNodeRepository;
   final EntriesMergedCallback? _onEntriesMerged;
@@ -104,21 +111,24 @@ class DeltaMerger {
     _onLog?.call(level, message, error, stack);
   }
 
-  /// Per-(channel, stream) chain of in-flight merges — see [merge].
-  final KeyedTaskChain<(ChannelId, StreamId)> _mergeChain = KeyedTaskChain();
-
   /// Filters, applies, and (if needed) requests continuation for one
   /// [DeltaResponse].
   ///
-  /// Serialized per (channel, stream): the merge body reads the version
-  /// vector, filters, and appends across awaits, so two overlapping
-  /// responses for the same stream (per-peer pending keys deliberately
-  /// allow concurrent same-stream pulls from two peers) would both pass
-  /// the filter against the same stale vector — the second append then
-  /// rejects the whole batch and its genuinely-new entries are delayed to
-  /// a later round, with a spurious error blaming the peer.
-  /// Failure isolation between chained merges is [KeyedTaskChain]'s
-  /// contract, not reimplemented here.
+  /// Runs under the stream's lock, shared with local appends, compaction and
+  /// removal: the merge body reads the version vector, filters, and appends
+  /// across awaits, so two overlapping responses for the same stream
+  /// (per-peer pending keys deliberately allow concurrent same-stream pulls
+  /// from two peers) would both pass the filter against the same stale
+  /// vector — the second append then rejects the whole batch and its
+  /// genuinely-new entries are delayed to a later round, with a spurious
+  /// error blaming the peer. A local append or compaction interleaving the
+  /// same way would be filtered against a vector it then outruns.
+  ///
+  /// The stream's existence is checked again once the lock is held: what
+  /// passed the engine's check before queuing here may have been removed
+  /// while this waited, and merging into it would restore entries to a stream
+  /// nothing answers for. Nothing in the body may take this stream's lock or
+  /// any channel lock — the lock is not re-entrant.
   ///
   /// [answered] is the pull this response answered, null when it answered
   /// none. It gates floor adoption, gap severity and whether there is a
@@ -129,9 +139,9 @@ class DeltaMerger {
     DeltaResponse response, {
     required AnsweredPull? answered,
   }) {
-    final chainKey = (response.channelId, response.streamId);
-    return _mergeChain.enqueue(
-      chainKey,
+    return _locks.withStream(
+      response.channelId,
+      response.streamId,
       () => _mergeInner(response, answered: answered),
     );
   }
@@ -140,6 +150,17 @@ class DeltaMerger {
     DeltaResponse response, {
     required AnsweredPull? answered,
   }) async {
+    final channel = await _channelRepository.findById(response.channelId);
+    if (channel == null || !channel.hasStream(response.streamId)) {
+      _log(
+        LogLevel.trace,
+        'a page for ${response.channelId}/${response.streamId} from '
+        '${response.sender} arrived after the stream was removed; nothing '
+        'merged',
+      );
+      return (continuation: null, mergedNewEntries: false);
+    }
+
     // Solicited means: this response answered a pull of ours, which the
     // engine settled against the requests it has in flight before calling
     // here.
@@ -305,8 +326,8 @@ class DeltaMerger {
       advanced,
       nowMs: _timePort.nowMs,
     );
-    // Issues the continuation synchronously, still inside this chained
-    // merge, right before returning it (see this class's doc for why the
+    // Issues the continuation synchronously, still inside the stream's
+    // merge span, right before returning it (see this class's doc for why the
     // timing matters).
     return (
       continuation: _onContinuationIssued(

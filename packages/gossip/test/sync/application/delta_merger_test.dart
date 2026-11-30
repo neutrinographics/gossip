@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:gossip/src/shared/domain/errors/sync_error.dart';
@@ -10,6 +11,10 @@ import 'package:gossip/src/shared/domain/value_objects/version_vector.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_time_port.dart';
 import 'package:gossip/src/sync/application/delta_merger.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
+import 'package:gossip/src/sync/domain/aggregates/channel_aggregate.dart';
+import 'package:gossip/src/sync/domain/interfaces/retention_policy.dart';
+import 'package:gossip/src/sync/infrastructure/in_memory_channel_repository.dart';
 import 'package:gossip/src/sync/domain/aggregates/stalled_range_registry.dart';
 import 'package:gossip/src/sync/domain/entities/pull_request.dart';
 import 'package:gossip/src/sync/domain/messages/delta_response.dart';
@@ -70,6 +75,8 @@ void main() {
   ({
     DeltaMerger merger,
     InMemoryEntryRepository entryRepository,
+    InMemoryChannelRepository channelRepository,
+    StreamLocks locks,
     HlcClock hlcClock,
     StalledRangeRegistry stalledRanges,
     InMemoryTimePort timePort,
@@ -90,6 +97,15 @@ void main() {
   })
   build() {
     final entryRepository = InMemoryEntryRepository();
+    final channelRepository = InMemoryChannelRepository();
+    final locks = StreamLocks();
+    final channel = ChannelAggregate(id: channelId, localNode: NodeId('local'))
+      ..createStream(
+        streamId,
+        const KeepAllRetention(),
+        occurredAt: DateTime(2026),
+      );
+    unawaited(channelRepository.save(channel));
     final timePort = InMemoryTimePort();
     final hlcClock = HlcClock(TimeSource(timePort));
     final stalledRanges = StalledRangeRegistry();
@@ -110,6 +126,8 @@ void main() {
 
     final merger = DeltaMerger(
       entryRepository: entryRepository,
+      channelRepository: channelRepository,
+      locks: locks,
       hlcClock: hlcClock,
       localNodeRepository: InMemoryLocalNodeRepository(),
       onError: errors.add,
@@ -161,6 +179,8 @@ void main() {
     return (
       merger: merger,
       entryRepository: entryRepository,
+      channelRepository: channelRepository,
+      locks: locks,
       hlcClock: hlcClock,
       stalledRanges: stalledRanges,
       timePort: timePort,
@@ -172,6 +192,43 @@ void main() {
       callOrder: callOrder,
     );
   }
+
+  group('DeltaMerger — stream span', () {
+    test(
+      'a stream removed while the merge waited is not merged into',
+      () async {
+        final h = build();
+        final held = Completer<void>();
+        final entered = Completer<void>();
+        final holder = h.locks.withStream(channelId, streamId, () async {
+          entered.complete();
+          await held.future;
+        });
+        await entered.future;
+
+        final merge = h.merger.merge(
+          deltaOf([entryOf(authorA, 1, 1001), entryOf(authorA, 2, 1002)]),
+          answered: answeredWhole,
+        );
+        await h.channelRepository.delete(channelId);
+        held.complete();
+        await holder;
+        final result = await merge;
+
+        expect(result.mergedNewEntries, isFalse);
+        expect(result.continuation, isNull);
+        expect(await h.entryRepository.getAll(channelId, streamId), isEmpty);
+        expect(
+          h.logs.any(
+            (l) => l.contains('trace') && l.contains('$channelId/$streamId'),
+          ),
+          isTrue,
+          reason: 'the dropped page is logged, not silent: ${h.logs}',
+        );
+        expect(h.newEntriesMergedCalls, isEmpty);
+      },
+    );
+  });
 
   group('DeltaMerger — contiguous merge', () {
     test('contiguous entries merge and advance the vector', () async {

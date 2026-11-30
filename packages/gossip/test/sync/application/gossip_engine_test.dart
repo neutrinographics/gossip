@@ -26,6 +26,8 @@ import 'package:gossip/src/sync/domain/value_objects/channel_digest.dart';
 import 'package:gossip/src/sync/domain/value_objects/stream_digest.dart';
 
 import 'gossip_engine_test_harness.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
+import '../../support/streams_exist_channel_repository.dart';
 
 void main() {
   GossipEngine createEngine(
@@ -37,6 +39,8 @@ void main() {
     final bus = InMemoryMessageBus();
     final messagePort = InMemoryMessagePort(localNode, bus);
     return GossipEngine(
+      channelRepository: StreamsExistChannelRepository(),
+      locks: StreamLocks(),
       codec: SyncMessageCodec(wireVersion: WireVersion.v2),
       localNode: localNode,
       peerDirectory: MembershipPeerDirectory(registry),
@@ -209,6 +213,8 @@ void main() {
       final peerPort = InMemoryMessagePort(peerNode, bus);
 
       final engine = GossipEngine(
+        channelRepository: StreamsExistChannelRepository(),
+        locks: StreamLocks(),
         codec: SyncMessageCodec(wireVersion: WireVersion.v2),
         localNode: localNode,
         peerDirectory: MembershipPeerDirectory(registry),
@@ -263,6 +269,8 @@ void main() {
         final peerPort = InMemoryMessagePort(peerNode, bus);
 
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -331,6 +339,8 @@ void main() {
         final errors = <SyncError>[];
         final logs = <String>[];
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(peerRegistry),
@@ -376,6 +386,8 @@ void main() {
         );
         // Provide explicit gossipInterval
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -406,6 +418,8 @@ void main() {
           InMemoryMessageBus(),
         );
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -444,6 +458,8 @@ void main() {
           InMemoryMessageBus(),
         );
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -478,6 +494,8 @@ void main() {
           InMemoryMessageBus(),
         );
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -508,6 +526,8 @@ void main() {
         );
 
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -547,6 +567,8 @@ void main() {
           );
 
           final engine = GossipEngine(
+            channelRepository: StreamsExistChannelRepository(),
+            locks: StreamLocks(),
             codec: SyncMessageCodec(wireVersion: WireVersion.v2),
             localNode: localNode,
             peerDirectory: MembershipPeerDirectory(registry),
@@ -582,6 +604,8 @@ void main() {
           );
 
           final engine = GossipEngine(
+            channelRepository: StreamsExistChannelRepository(),
+            locks: StreamLocks(),
             codec: SyncMessageCodec(wireVersion: WireVersion.v2),
             localNode: localNode,
             peerDirectory: MembershipPeerDirectory(registry),
@@ -623,6 +647,8 @@ void main() {
         );
 
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -655,6 +681,8 @@ void main() {
         );
 
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -695,6 +723,8 @@ void main() {
         final peerPort = InMemoryMessagePort(peerId, bus);
 
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -738,6 +768,8 @@ void main() {
         final peerPort = InMemoryMessagePort(peerId, bus);
 
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -792,6 +824,8 @@ void main() {
           final healthyPort = InMemoryMessagePort(healthyPeerId, bus);
 
           final engine = GossipEngine(
+            channelRepository: StreamsExistChannelRepository(),
+            locks: StreamLocks(),
             codec: SyncMessageCodec(wireVersion: WireVersion.v2),
             localNode: localNode,
             peerDirectory: MembershipPeerDirectory(registry),
@@ -846,6 +880,8 @@ void main() {
         final peerPort2 = InMemoryMessagePort(peer2, bus);
 
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(registry),
@@ -933,6 +969,8 @@ void main() {
         );
 
         final engineA = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: nodeA,
           peerDirectory: MembershipPeerDirectory(registryA),
@@ -943,6 +981,8 @@ void main() {
         );
 
         final engineB = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: SyncMessageCodec(wireVersion: WireVersion.v2),
           localNode: nodeB,
           peerDirectory: MembershipPeerDirectory(registryB),

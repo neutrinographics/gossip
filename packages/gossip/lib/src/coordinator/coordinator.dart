@@ -324,6 +324,8 @@ class Coordinator {
         localNode: localNode,
         peerDirectory: MembershipPeerDirectory(peerRegistry),
         entryRepository: entryRepository,
+        channelRepository: cachedChannelRepo,
+        locks: streamLocks,
         timePort: timePort,
         messagePort: messagePort,
         onError: coordinator._handleError,
