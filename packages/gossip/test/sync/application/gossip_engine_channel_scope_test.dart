@@ -211,5 +211,28 @@ void main() {
       h.engine.stop();
       h.stopListening();
     });
+
+    test(
+      'clearPendingForChannel is not news: the pace is left as it was',
+      () async {
+        final h = GossipEngineTestHarness(adaptiveTimingEnabled: true);
+        final peer = h.addPeer('peer1');
+        h.peerRegistry.recordPeerRtt(
+          peer.id,
+          const Duration(milliseconds: 500),
+        );
+        h.engine.start();
+        for (var i = 0; i < 6; i++) {
+          await h.engine.performGossipRound();
+        }
+        final stretched = h.engine.effectiveGossipInterval;
+        expect(stretched, greaterThan(const Duration(seconds: 1)));
+
+        h.engine.clearPendingForChannel(ChannelId('gone'));
+
+        expect(h.engine.effectiveGossipInterval, stretched);
+        h.engine.stop();
+      },
+    );
   });
 }

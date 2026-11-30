@@ -1750,8 +1750,11 @@ class GossipEngine {
   ///
   /// One already-copied debounce batch can still push the removed channel's
   /// entry once; receivers that do not hold the channel drop it.
+  ///
+  /// Deliberately not news: a removal is strictly less for this node to
+  /// remember, never something new to gossip about, so the cadence is left
+  /// exactly as it was.
   void clearPendingForChannel(ChannelId channelId) {
-    _recordNews();
     _pulls = OutstandingPullTracker.clearForChannel(_pulls, channelId);
     _merger.clearReportedGapsForChannel(channelId);
     _stalledRanges.clearForChannel(channelId);
