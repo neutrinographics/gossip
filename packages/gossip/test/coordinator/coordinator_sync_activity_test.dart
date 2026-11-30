@@ -78,6 +78,55 @@ void main() {
       },
     );
 
+    test(
+      'removeChannel clears its outstanding pulls so isQuiescent recovers',
+      () async {
+        final bus = InMemoryMessageBus();
+        final peerId = NodeId('peer-1');
+        final peerPort = InMemoryMessagePort(peerId, bus);
+        final coordinator = await createTestCoordinator(
+          bus: bus,
+          timePort: InMemoryTimePort(),
+        );
+        final channel = await coordinator.createChannel(ChannelId('ch1'));
+        await channel.getOrCreateStream(StreamId('s1'));
+        await coordinator.start();
+        await coordinator.addPeer(peerId);
+
+        await peerPort.send(
+          localNode,
+          SyncMessageCodec(wireVersion: WireVersion.v2).encode(
+            DigestResponse(
+              sender: peerId,
+              digests: [
+                ChannelDigest(
+                  channelId: ChannelId('ch1'),
+                  streams: [
+                    StreamDigest(
+                      streamId: StreamId('s1'),
+                      version: VersionVector({peerId: 5}),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+        await pumpUntil(
+          () => coordinator.gossipSyncActivity.outstandingPulls == 1,
+          describe: 'the engine arming a pending pull for the advertised entry',
+        );
+
+        // The engine forgets the channel inside the removal, so a pull for
+        // a channel this node no longer holds cannot wedge "syncing…".
+        expect(await coordinator.removeChannel(ChannelId('ch1')), isTrue);
+        expect(coordinator.gossipSyncActivity.outstandingPulls, equals(0));
+        expect(coordinator.gossipSyncActivity.isQuiescent, isTrue);
+
+        await peerPort.close();
+      },
+    );
+
     test('reports quiescent in local-only mode (no gossip engine)', () async {
       final coordinator = await createTestCoordinator();
 

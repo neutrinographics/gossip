@@ -49,8 +49,10 @@ import 'package:gossip/src/coordinator/sync_state.dart';
 /// ## Threading Model
 ///
 /// **Important:** All [Coordinator] operations must run in the same Dart isolate.
-/// The library uses no locks or synchronization primitives. Accessing a
-/// coordinator from multiple isolates will cause data corruption.
+/// The library uses no thread synchronisation and no OS-level locks; the
+/// only locks it takes are its own in-isolate async ones, which order
+/// concurrent operations on one stream or channel. Accessing a coordinator
+/// from multiple isolates will cause data corruption.
 ///
 /// ## Network Synchronization
 ///
@@ -261,8 +263,13 @@ class Coordinator {
     // assumption that channel aggregates are mutated in-place.
     final cachedChannelRepo = CachingChannelRepository(channelRepository);
 
+    // One holder for every path that mutates a stream: later services take
+    // this same instance so their spans exclude each other.
+    final streamLocks = StreamLocks();
+
     final materializationService = MaterializationService(
       entryRepository: entryRepository,
+      locks: streamLocks,
     );
 
     // Declared ahead of the services so their event callbacks can delegate
@@ -271,6 +278,7 @@ class Coordinator {
     late final Coordinator coordinator;
 
     final channelService = ChannelService(
+      locks: streamLocks,
       localNode: localNode,
       hlcClock: hlcClock,
       channelRepository: cachedChannelRepo,
@@ -318,6 +326,8 @@ class Coordinator {
         localNode: localNode,
         peerDirectory: MembershipPeerDirectory(peerRegistry),
         entryRepository: entryRepository,
+        channelRepository: cachedChannelRepo,
+        locks: streamLocks,
         timePort: timePort,
         messagePort: messagePort,
         onError: coordinator._handleError,
@@ -574,7 +584,10 @@ class Coordinator {
       return false;
     }
 
-    final removed = await _channelService.removeChannel(channelId);
+    final removed = await _channelService.removeChannel(
+      channelId,
+      forget: (id) => _gossipEngine?.clearPendingForChannel(id),
+    );
     if (!removed) {
       return false;
     }
@@ -938,6 +951,15 @@ class Coordinator {
     }
 
     _startCompaction();
+
+    // A channel created between the first load and the transition above was
+    // not pushed to the engine (createChannel pushes only while running), so
+    // it would go ungossiped until the next restart.
+    if (_gossipEngine != null) {
+      final fresh = await _loadChannels();
+      if (epoch != _lifecycleEpoch || _state != SyncState.running) return;
+      _gossipEngine!.setChannels(fresh);
+    }
   }
 
   /// Stops the coordinator and ceases all synchronization.

@@ -47,6 +47,7 @@ export 'application/gossip_engine.dart';
 export 'application/materialization/fold_cursor.dart';
 export 'application/materialization/materialization_service.dart';
 export 'application/materialization/materializer_state.dart';
+export 'application/stream_locks.dart';
 
 // Infrastructure (incl. MembershipPeerDirectory, the sole membership-facing
 // ACL, and SyncMessageCodec, sync's half of the dissolved central codec)

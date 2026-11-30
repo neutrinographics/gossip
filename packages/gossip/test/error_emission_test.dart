@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:test/test.dart';
 import 'package:gossip/src/shared/domain/errors/sync_error.dart';
 import 'package:gossip/src/shared/domain/value_objects/node_id.dart';
@@ -20,6 +21,7 @@ import 'package:gossip/src/shared/domain/value_objects/wire_version.dart';
 import 'package:gossip/src/membership/infrastructure/membership_message_codec.dart';
 import 'package:gossip/src/sync/application/channel_service.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository.dart';
+import 'support/streams_exist_channel_repository.dart';
 
 /// A mock MessagePort that throws on send for testing error handling.
 class ThrowingMessagePort implements MessagePort {
@@ -94,6 +96,8 @@ void main() {
 
       final errors = <SyncError>[];
       final engine = GossipEngine(
+        channelRepository: StreamsExistChannelRepository(),
+        locks: StreamLocks(),
         codec: SyncMessageCodec(wireVersion: WireVersion.v2),
         localNode: localNode,
         peerDirectory: MembershipPeerDirectory(peerRegistry),
@@ -125,6 +129,8 @@ void main() {
 
       final errors = <SyncError>[];
       final engine = GossipEngine(
+        channelRepository: StreamsExistChannelRepository(),
+        locks: StreamLocks(),
         codec: SyncMessageCodec(wireVersion: WireVersion.v2),
         localNode: localNode,
         peerDirectory: MembershipPeerDirectory(peerRegistry),
@@ -206,6 +212,7 @@ void main() {
 
       final errors = <SyncError>[];
       final service = ChannelService(
+        locks: StreamLocks(),
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
         channelRepository: null, // No repository
@@ -231,6 +238,7 @@ void main() {
 
         final errors = <SyncError>[];
         final service = ChannelService(
+          locks: StreamLocks(),
           localNode: localNode,
           localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
           channelRepository: null,
@@ -261,6 +269,7 @@ void main() {
 
         final errors = <SyncError>[];
         final service = ChannelService(
+          locks: StreamLocks(),
           localNode: localNode,
           localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
           channelRepository: null,

@@ -27,6 +27,8 @@ import 'package:gossip/src/sync/domain/value_objects/stream_digest.dart';
 import 'package:test/test.dart';
 
 import 'gossip_engine_test_harness.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
+import '../../support/streams_exist_channel_repository.dart';
 
 void main() {
   final channelId = ChannelId('ch1');
@@ -464,6 +466,8 @@ void main() {
         PeerRegistry registry,
         InMemoryEntryRepository repo,
       ) => GossipEngine(
+        channelRepository: StreamsExistChannelRepository(),
+        locks: StreamLocks(),
         codec: SyncMessageCodec(wireVersion: WireVersion.v2),
         localNode: node,
         peerDirectory: MembershipPeerDirectory(registry),

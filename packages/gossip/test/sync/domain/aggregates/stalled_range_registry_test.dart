@@ -328,5 +328,34 @@ void main() {
         base,
       );
     });
+
+    test(
+      'clearForChannel drops that channel\'s records and keeps another\'s',
+      () {
+        final r = registry();
+        final otherChannel = ChannelId('other-ch');
+        for (final channel in [channelId, otherChannel]) {
+          r.recordGap(
+            peer,
+            channel,
+            streamId,
+            author,
+            expectedNext: 6,
+            advertisedMax: 208,
+            nowMs: 0,
+          );
+        }
+
+        r.clearForChannel(channelId);
+
+        final base = VersionVector({author: 5});
+        expect(r.shapeSince(peer, channelId, streamId, base, nowMs: 0), base);
+        expect(
+          r.shapeSince(peer, otherChannel, streamId, base, nowMs: 0)[author],
+          208,
+          reason: 'the other channel keeps its suppression',
+        );
+      },
+    );
   });
 }

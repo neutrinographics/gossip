@@ -8,6 +8,7 @@ import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_channel_repository.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_entry_repository.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:test/test.dart';
 
 /// Part C item 8: `channel_service_append_race_test.dart` only interleaves
@@ -15,10 +16,9 @@ import 'package:test/test.dart';
 /// `channel_service_compaction_isolation_test.dart` only interleaves
 /// compaction across DIFFERENT streams (isolating a throwing retention
 /// policy) — neither exercises an append racing an in-flight compaction on
-/// the SAME stream. `ChannelService.appendEntry` serializes appends to a
-/// stream against each other via `_appendChain`, but `compactStream` is NOT
-/// part of that queue, so this is the one interleaving window the append
-/// race test doesn't cover.
+/// the SAME stream. `ChannelService.appendEntry` and `compactStream` both run
+/// under the stream's lock, so this pins that the two exclude each other —
+/// the one interleaving the append race test doesn't cover.
 void main() {
   test('an append racing an in-flight compaction on the same stream: neither '
       'is lost, and sequence allocation stays monotonic', () async {
@@ -27,6 +27,7 @@ void main() {
     final streamId = StreamId('s1');
     final entryRepository = InMemoryEntryRepository();
     final service = ChannelService(
+      locks: StreamLocks(),
       localNode: localNode,
       localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
       channelRepository: InMemoryChannelRepository(),
@@ -45,10 +46,8 @@ void main() {
     }
 
     // Fire an append and a compaction WITHOUT awaiting between them.
-    // compactStream isn't serialized against appendEntry's per-stream
-    // queue, so this is the genuine interleaving window: both are
-    // multi-await async functions racing on the same underlying storage
-    // list.
+    // Both are multi-await async functions on the same underlying storage
+    // list; the stream lock is what keeps them from interleaving.
     final appendFuture = service.appendEntry(
       channelId,
       streamId,

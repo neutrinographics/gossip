@@ -18,6 +18,8 @@ import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/version_vector.dart';
 import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 import 'package:gossip/src/sync/domain/aggregates/channel_aggregate.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
+import 'package:gossip/src/sync/domain/interfaces/channel_repository.dart';
 import 'package:gossip/src/sync/domain/interfaces/entry_repository.dart';
 import 'package:gossip/src/shared/domain/interfaces/time_port.dart';
 import 'package:gossip/src/shared/domain/interfaces/message_port.dart';
@@ -321,6 +323,8 @@ class GossipEngine {
     required this.localNode,
     required this.peerDirectory,
     required this.entryRepository,
+    required ChannelRepository channelRepository,
+    required StreamLocks locks,
     required this.timePort,
     required this.messagePort,
     this.onError,
@@ -346,6 +350,8 @@ class GossipEngine {
     // initializer list and the body.
     _merger = DeltaMerger(
       entryRepository: entryRepository,
+      channelRepository: channelRepository,
+      locks: locks,
       hlcClock: _hlcClock,
       localNodeRepository: _localNodeRepository,
       onEntriesMerged: onEntriesMerged,
@@ -1732,5 +1738,32 @@ class GossipEngine {
     _stalledRanges.clearForPeer(peer);
     _holdings = _holdings.forget(peer);
     _digestBudgeter.forget(peer);
+  }
+
+  /// Clears this engine's per-channel bookkeeping for a [channelId] that was
+  /// just removed: pending pulls addressed to it (they can never be answered
+  /// — the stream they were for is gone), its reported-gap and stalled-range
+  /// diagnosis state, and any local write still buffered for the reactive
+  /// pusher.
+  ///
+  /// The removal runs this inside its own span, under the channel and stream
+  /// locks. Run after the span instead, with the channel lock free, it could
+  /// clear the state of a new incarnation created in between rather than the
+  /// removed channel's. Without it, a channel recreated under the same id
+  /// would inherit stale marks — most visibly a pull that outlives the
+  /// removal and suppresses the recreated channel's first pull until its
+  /// deadline passes.
+  ///
+  /// One already-copied debounce batch can still push the removed channel's
+  /// entry once; receivers that do not hold the channel drop it.
+  ///
+  /// Deliberately not news: a removal is strictly less for this node to
+  /// remember, never something new to gossip about, so the cadence is left
+  /// exactly as it was.
+  void clearPendingForChannel(ChannelId channelId) {
+    _pulls = OutstandingPullTracker.clearForChannel(_pulls, channelId);
+    _merger.clearReportedGapsForChannel(channelId);
+    _stalledRanges.clearForChannel(channelId);
+    _pusher.clearForChannel(channelId);
   }
 }

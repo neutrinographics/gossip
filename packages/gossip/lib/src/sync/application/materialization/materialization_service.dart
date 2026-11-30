@@ -1,11 +1,11 @@
 import 'package:gossip/src/sync/domain/interfaces/entry_repository.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
-import 'package:gossip/src/shared/domain/services/keyed_task_chain.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/sync/application/materialization/fold_cursor.dart';
 import 'package:gossip/src/sync/application/materialization/materializer_state.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 
 /// Application service managing materialized state for event streams.
 ///
@@ -17,64 +17,67 @@ import 'package:gossip/src/sync/application/materialization/materializer_state.d
 /// are persisted via the [StateMaterializer.save] callback.
 class MaterializationService {
   final EntryRepository _entryRepository;
+  final StreamLocks _locks;
 
   final Map<(ChannelId, StreamId, Type), MaterializerState<dynamic>> _states =
       {};
 
-  /// Chain serializing all fold-engine operations (initialize, fold,
-  /// rebuild) per materializer. Operations have awaits between reading and
-  /// publishing state; running them concurrently lets a slow initialization
-  /// clobber a fold that completed meanwhile.
-  ///
-  /// Keyed by the [MaterializerState] instance itself (identity, not `==`)
-  /// — it has no `==` override, which is exactly right here: each
-  /// registration owns one long-lived state object, so identity is already
-  /// the correct notion of "same materializer" and there's nothing a
-  /// value-based `==` would add.
-  final KeyedTaskChain<MaterializerState<dynamic>> _ops = KeyedTaskChain();
-
-  MaterializationService({required EntryRepository entryRepository})
-    : _entryRepository = entryRepository;
+  MaterializationService({
+    required EntryRepository entryRepository,
+    required StreamLocks locks,
+  }) : _entryRepository = entryRepository,
+       _locks = locks;
 
   /// Registers a materializer for a (channel, stream, type) triple.
   ///
   /// Multiple materializers with different state types can coexist on the
   /// same stream. Registering a materializer with the same state type
-  /// replaces (and disposes) the previous one — awaited, so its stream
-  /// listeners get onDone and a dispose failure surfaces to the caller.
+  /// replaces the previous one, which is disposed at once.
+  ///
+  /// Returns the replaced state's closing (see [MaterializerState.dispose]);
+  /// a caller holding a lock must not await it, and owes its failure a
+  /// report.
   Future<void> register<T>(
     ChannelId channelId,
     StreamId streamId,
     StateMaterializer<T> materializer,
-  ) async {
+  ) {
     final key = (channelId, streamId, T);
-    // Insert synchronously (callers may not await), then dispose the
-    // replaced state — awaited so its listeners get onDone and a dispose
-    // failure surfaces here rather than as an unhandled async error.
     final previous = _states[key];
     _states[key] = MaterializerState<T>(materializer);
-    await previous?.dispose();
+    return previous?.dispose() ?? Future<void>.value();
   }
 
   /// Returns the materialized state, initializing on first call.
   ///
-  /// Returns null if no materializer of type [T] is registered.
+  /// Returns null if no materializer of type [T] is registered, or if it was
+  /// disposed while this call waited for the stream lock.
+  ///
+  /// First-use initialisation takes the stream's lock itself, so it cannot
+  /// read a stream a removal is clearing; callers must not hold that stream's
+  /// lock around this call (the lock is not re-entrant).
   Future<T?> getState<T>(ChannelId channelId, StreamId streamId) async {
-    final matState = _states[(channelId, streamId, T)];
+    final key = (channelId, streamId, T);
+    final matState = _states[key];
     if (matState == null) return null;
-    final typed = matState as MaterializerState<T>;
+    final registered = matState as MaterializerState<T>;
+    // Discarding drops a state from the registry at once; the mark is the
+    // backstop should a disposed state ever be reachable here again.
+    if (registered.disposed) return null;
+    if (registered.isInitialized) return registered.cachedState;
 
-    if (!typed.isInitialized) {
-      await _ops.enqueue(typed, () async {
-        // Re-check inside the chain: a queued-ahead operation may have
-        // initialized already.
-        if (!typed.isInitialized) {
-          await _initialize<T>(typed, channelId, streamId);
-        }
-      });
-    }
+    return _locks.withStream(channelId, streamId, () async {
+      // Look up again: the wait may have outlived this state — a disposal
+      // removed it, or a registration replaced it.
+      final current = _states[key] as MaterializerState<T>?;
+      if (current == null || current.disposed) return null;
 
-    return typed.cachedState;
+      // A span queued ahead of this one may have initialized already.
+      if (!current.isInitialized) {
+        await _initialize<T>(current, channelId, streamId);
+      }
+      return current.cachedState;
+    });
   }
 
   /// Returns the broadcast stream of state updates.
@@ -90,54 +93,61 @@ class MaterializationService {
   ///
   /// If [containsOutOfOrderEntries] is true, performs a full rebuild.
   /// Otherwise performs an incremental fold of only the new entries.
+  ///
+  /// Called only from inside the stream's span (an append's or a merge's),
+  /// which is what orders folds per materializer: every materializer of a
+  /// stream is folded inside that stream's span, so this service keeps no
+  /// chain of its own. It takes no lock, since the lock is not re-entrant.
   Future<void> foldEntries(
     ChannelId channelId,
     StreamId streamId,
     List<LogEntry> entries, {
     bool containsOutOfOrderEntries = false,
   }) async {
-    // Enqueue for ALL materializers before awaiting any: awaiting
+    // Start the fold for ALL materializers before awaiting any: awaiting
     // sequentially lets one throwing materializer starve its siblings of
     // the batch — their cursors then jump over it on the next successful
     // fold, a silent permanent divergence. Future.wait (non-eager) lets
     // every fold finish and still surfaces the first failure.
     final tasks = [
       for (final matState in _statesForStream(channelId, streamId).toList())
-        _ops.enqueue(
+        _foldForState(
           matState,
-          () => _foldForState(
-            matState,
-            channelId,
-            streamId,
-            entries,
-            containsOutOfOrderEntries: containsOutOfOrderEntries,
-          ),
+          channelId,
+          streamId,
+          entries,
+          containsOutOfOrderEntries: containsOutOfOrderEntries,
         ),
     ];
     await Future.wait(tasks);
   }
 
   /// Forces a full rebuild of all materializers for the stream.
+  ///
+  /// Called only from inside the stream's span (a reset's or a
+  /// compaction's), like [foldEntries]; every rebuild is started before any
+  /// is awaited for the same reason.
   Future<void> reset(ChannelId channelId, StreamId streamId) async {
     final tasks = [
       for (final matState in _statesForStream(channelId, streamId).toList())
-        _ops.enqueue(
-          matState,
-          () => _fullRebuild(matState, channelId, streamId),
-        ),
+        _fullRebuild(matState, channelId, streamId),
     ];
     await Future.wait(tasks);
   }
 
-  /// Disposes all materializer state for a channel.
-  Future<void> disposeChannel(ChannelId channelId) async {
-    final keysToRemove = _states.keys
-        .where((key) => key.$1 == channelId)
-        .toList();
-    for (final key in keysToRemove) {
-      await _states[key]?.dispose();
-      _states.remove(key);
-    }
+  /// Discards every materializer state of a channel at once, so a read or
+  /// fold that runs after this call finds none — the counterpart of
+  /// Kotlin's `discard`, a plain map removal.
+  ///
+  /// Returns the closing of their state streams (see
+  /// [MaterializerState.dispose]); a removal holds the channel's and its
+  /// streams' locks around this call, so it must not await that closing,
+  /// and owes its failure a report.
+  Future<void> discardChannel(ChannelId channelId) {
+    final keys = _states.keys.where((key) => key.$1 == channelId).toList();
+    return Future.wait([
+      for (final key in keys) _states.remove(key)!.dispose(),
+    ]).then<void>((_) {});
   }
 
   /// Disposes all materializer state.
@@ -170,7 +180,7 @@ class MaterializationService {
     bool containsOutOfOrderEntries = false,
   }) async {
     if (!matState.isInitialized) {
-      // Operations are serialized per materializer and entries are stored
+      // Folds are serialized by the stream span and entries are stored
       // before foldEntries is called, so initialization's getAll() is
       // guaranteed to include [newEntries] — no separate fold needed.
       // BUT that guarantee only covers in-order batches: [_initialize]

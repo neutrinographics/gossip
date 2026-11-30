@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:test/test.dart';
 import 'package:gossip/src/sync/application/channel_service.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
@@ -26,6 +27,7 @@ void main() {
       entryRepo = InMemoryEntryRepository();
       errors = <SyncError>[];
       service = ChannelService(
+        locks: StreamLocks(),
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
         channelRepository: channelRepo,
@@ -107,7 +109,7 @@ void main() {
         await service.createChannel(channelId);
         expect(await channelRepo.exists(channelId), isTrue);
 
-        final removed = await service.removeChannel(channelId);
+        final removed = await service.removeChannel(channelId, forget: (_) {});
 
         expect(removed, isTrue);
         expect(await channelRepo.exists(channelId), isFalse);
@@ -121,13 +123,16 @@ void main() {
 
         expect(await entryRepo.getAll(channelId, streamId), hasLength(2));
 
-        await service.removeChannel(channelId);
+        await service.removeChannel(channelId, forget: (_) {});
 
         expect(await entryRepo.getAll(channelId, streamId), isEmpty);
       });
 
       test('returns false for non-existent channel', () async {
-        final removed = await service.removeChannel(ChannelId('non-existent'));
+        final removed = await service.removeChannel(
+          ChannelId('non-existent'),
+          forget: (_) {},
+        );
 
         expect(removed, isFalse);
       });
@@ -137,12 +142,16 @@ void main() {
         // branch itself, so it deliberately does not use the hoisted
         // `service` (which always has a channelRepository).
         final bareService = ChannelService(
+          locks: StreamLocks(),
           localNode: localNode,
           localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
           channelRepository: null,
         );
 
-        final removed = await bareService.removeChannel(channelId);
+        final removed = await bareService.removeChannel(
+          channelId,
+          forget: (_) {},
+        );
 
         expect(removed, isFalse);
       });

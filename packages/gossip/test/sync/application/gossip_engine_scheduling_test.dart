@@ -25,6 +25,8 @@ import '../../support/pump.dart';
 import '../../support/scripted_delay_time_port.dart';
 import '../../support/unjittered_random.dart';
 import 'gossip_engine_test_harness.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
+import '../../support/streams_exist_channel_repository.dart';
 
 void main() {
   group('GossipEngine scheduling', () {
@@ -177,6 +179,8 @@ void main() {
       final localNode = NodeId('local');
       final errors = <SyncError>[];
       final engine = GossipEngine(
+        channelRepository: StreamsExistChannelRepository(),
+        locks: StreamLocks(),
         codec: SyncMessageCodec(wireVersion: WireVersion.v2),
         localNode: localNode,
         peerDirectory: MembershipPeerDirectory(
@@ -248,6 +252,8 @@ void main() {
         final streamId = StreamId('s1');
 
         final engine = GossipEngine(
+          channelRepository: StreamsExistChannelRepository(),
+          locks: StreamLocks(),
           codec: codec,
           localNode: localNode,
           peerDirectory: MembershipPeerDirectory(peerRegistry),
@@ -390,6 +396,8 @@ void main() {
       final streamId = StreamId('s1');
 
       final engine = GossipEngine(
+        channelRepository: StreamsExistChannelRepository(),
+        locks: StreamLocks(),
         codec: codec,
         localNode: localNode,
         peerDirectory: MembershipPeerDirectory(peerRegistry),

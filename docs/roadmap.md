@@ -25,8 +25,15 @@ audit's one exposed-surface finding closed the same evening as v52, and
 **accepted by the first real room on v52 on 2026-09-22**: eight phones,
 `wait=` 0 / 120 ms, no timeouts, no warnings
 ([2026-09-22 measurement](audits/2026-09-22-production-meeting-v52.md)) —
-ahead of the wire work. Work
-proceeds in this order (owner-set; rationale for the original ordering in
+ahead of the wire work.
+
+**Baseline assessment, step 1 — ◐ done on its branch, pending merge
+(2026-11-30):** on that branch the Dart core has one `StreamLocks` holder shared by local writes, compaction, folds, inbound merges
+and channel removal, with removal as one span ([design](superpowers/specs/2026-11-30-dart-stream-exclusion-design.md);
+[assessment](https://claude.ai/artifact/CQPVfPJJotayqdSMNCAeVU)). Step 2
+(materializer cost on merge) builds on it.
+
+Work proceeds in this order (owner-set; rationale for the original ordering in
 the [retirement decision record](superpowers/specs/2026-09-01-swim-slimdown-decision.md)'s
 review outcome and the parity program; re-ordered 2026-09-02 after the
 purification batch merged):

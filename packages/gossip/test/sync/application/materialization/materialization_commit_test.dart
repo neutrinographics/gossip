@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:gossip/src/sync/application/materialization/fold_cursor.dart';
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/hlc.dart';
@@ -57,7 +58,10 @@ void main() {
       // Arrange: an initialized materializer at state S0 (one entry folded),
       // then make the next save throw.
       final repo = InMemoryEntryRepository();
-      final service = MaterializationService(entryRepository: repo);
+      final service = MaterializationService(
+        entryRepository: repo,
+        locks: StreamLocks(),
+      );
       final mat = _SaveFailingMaterializer();
       await service.register<int>(channelId, streamId, mat);
 
@@ -140,7 +144,10 @@ void main() {
 
     // Arrange: e1 committed, then break save.
     final repo = InMemoryEntryRepository();
-    final service = MaterializationService(entryRepository: repo);
+    final service = MaterializationService(
+      entryRepository: repo,
+      locks: StreamLocks(),
+    );
     final mat = _SaveFailingMaterializer();
     await service.register<int>(channelId, streamId, mat);
 
@@ -199,7 +206,10 @@ void main() {
     // Arrange: an initialized materializer at state S0 (one entry folded),
     // then make the next save throw.
     final repo = InMemoryEntryRepository();
-    final service = MaterializationService(entryRepository: repo);
+    final service = MaterializationService(
+      entryRepository: repo,
+      locks: StreamLocks(),
+    );
     final mat = _SaveFailingMaterializer();
     await service.register<int>(channelId, streamId, mat);
 
@@ -278,7 +288,10 @@ void main() {
       // Arrange: an unregistered-then-registered materializer whose first
       // save (during initialization) throws.
       final repo = InMemoryEntryRepository();
-      final service = MaterializationService(entryRepository: repo);
+      final service = MaterializationService(
+        entryRepository: repo,
+        locks: StreamLocks(),
+      );
       final mat = _SaveFailingMaterializer()..shouldThrowOnSave = true;
       await service.register<int>(channelId, streamId, mat);
 
@@ -335,7 +348,10 @@ void main() {
     // _foldForState's uninitialized branch), landing the persisted
     // cursor on e2.
     final repo = InMemoryEntryRepository();
-    final service = MaterializationService(entryRepository: repo);
+    final service = MaterializationService(
+      entryRepository: repo,
+      locks: StreamLocks(),
+    );
     final mat = _SaveFailingMaterializer();
     await service.register<int>(channelId, streamId, mat);
 

@@ -16,6 +16,10 @@ class MaterializerState<T> {
   FoldCursor? cursor;
   bool isInitialized = false;
 
+  /// True once [dispose] has run, so a caller parked on the stream lock can
+  /// tell that the state it looked up before waiting is gone.
+  bool disposed = false;
+
   final StreamController<T> _stateController = StreamController<T>.broadcast();
 
   MaterializerState(this.materializer);
@@ -29,7 +33,15 @@ class MaterializerState<T> {
     }
   }
 
-  Future<void> dispose() async {
-    await _stateController.close();
+  /// Marks this state disposed at once and starts closing its state stream,
+  /// returning that close.
+  ///
+  /// The close completes only once every subscriber has taken its done
+  /// event, which a paused subscription, or an `await for` whose body waits
+  /// on this stream's lock, never does — so a caller holding a lock must not
+  /// await it.
+  Future<void> dispose() {
+    disposed = true;
+    return _stateController.close();
   }
 }

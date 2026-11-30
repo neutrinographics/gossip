@@ -159,4 +159,80 @@ void main() {
       expect(response.inReplyTo, name);
     });
   });
+
+  group('channel removal', () {
+    test('clearPendingForChannel drops pulls and buffered pushes for the '
+        'channel only', () async {
+      final h = GossipEngineTestHarness(
+        gossipInterval: const Duration(seconds: 100),
+      );
+      final peer = h.addPeer('peer1');
+      final a = ChannelId('a');
+      final b = ChannelId('b');
+      h.createChannel('a', streamIds: ['s1']);
+      h.createChannel('b', streamIds: ['s1']);
+      h.startListening();
+      h.engine.start();
+      for (final channel in [a, b]) {
+        await h.armPull(
+          peer,
+          channelId: channel,
+          streamId: streamId,
+          peerVersion: VersionVector({author: 1}),
+        );
+      }
+      expect(h.engine.outstandingPullCount, 2);
+      final (messages, sub) = h.captureMessages(peer);
+      for (final channel in [a, b]) {
+        h.engine.notifyLocalWrite(
+          channel,
+          streamId,
+          LogEntry(
+            author: h.localNode,
+            sequence: 1,
+            timestamp: Hlc(1001, 0),
+            payload: Uint8List.fromList([1]),
+          ),
+        );
+      }
+
+      h.engine.clearPendingForChannel(a);
+
+      expect(h.engine.outstandingPullCount, 1);
+      await h.timePort.advance(const Duration(milliseconds: 150));
+      await h.flush(3);
+      expect(
+        messages.whereType<DeltaResponse>().map((m) => m.channelId),
+        equals([b]),
+        reason: 'only the surviving channel\'s buffered push is sent',
+      );
+
+      await sub.cancel();
+      h.engine.stop();
+      h.stopListening();
+    });
+
+    test(
+      'clearPendingForChannel is not news: the pace is left as it was',
+      () async {
+        final h = GossipEngineTestHarness(adaptiveTimingEnabled: true);
+        final peer = h.addPeer('peer1');
+        h.peerRegistry.recordPeerRtt(
+          peer.id,
+          const Duration(milliseconds: 500),
+        );
+        h.engine.start();
+        for (var i = 0; i < 6; i++) {
+          await h.engine.performGossipRound();
+        }
+        final stretched = h.engine.effectiveGossipInterval;
+        expect(stretched, greaterThan(const Duration(seconds: 1)));
+
+        h.engine.clearPendingForChannel(ChannelId('gone'));
+
+        expect(h.engine.effectiveGossipInterval, stretched);
+        h.engine.stop();
+      },
+    );
+  });
 }

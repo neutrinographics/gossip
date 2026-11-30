@@ -14,6 +14,17 @@ import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 /// - State type T should be immutable for safety
 /// - `save()` is called after folding a batch (not per entry)
 ///
+/// ## Locks held around `initial()` and `save()`
+/// Both run inside the stream's span: the library holds that stream's lock,
+/// and the lock is not re-entrant. From inside either, do not await a write
+/// to the same stream (an append, `resetState`, a compaction) or a first-use
+/// `getState` of it — each waits for the lock this call holds — and do not
+/// await any channel-level call (`createStream`, `addMember`,
+/// `removeChannel`, …), which takes the channel's lock, the reverse of the
+/// order a removal takes them in, and can deadlock against one. Either
+/// failure is a silent hang, not an error; start such work without awaiting
+/// it. `fold()` is synchronous and cannot await anything.
+///
 /// ## Cursor
 /// The cursor is an opaque string representing the last-folded entry position.
 /// It must be stored alongside the state and returned from `initial()` on

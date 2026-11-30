@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/hlc.dart';
@@ -74,7 +75,10 @@ void main() {
   test('one throwing materializer does not starve its siblings of the '
       'batch', () async {
     final repo = InMemoryEntryRepository();
-    final service = MaterializationService(entryRepository: repo);
+    final service = MaterializationService(
+      entryRepository: repo,
+      locks: StreamLocks(),
+    );
     // The thrower registers FIRST so it is folded first.
     await service.register<int>(channelId, streamId, _ThrowingMaterializer());
     await service.register<String>(
@@ -112,7 +116,10 @@ void main() {
 
     // Session 1: fold one entry, persist state + cursor.
     final session1 = _PersistingCounter();
-    final service1 = MaterializationService(entryRepository: repo);
+    final service1 = MaterializationService(
+      entryRepository: repo,
+      locks: StreamLocks(),
+    );
     await service1.register<int>(channelId, streamId, session1);
     final e1 = LogEntry(
       author: author,
@@ -144,7 +151,10 @@ void main() {
       persistedState: session1.persistedState,
       persistedCursor: session1.persistedCursor,
     );
-    final service2 = MaterializationService(entryRepository: repo);
+    final service2 = MaterializationService(
+      entryRepository: repo,
+      locks: StreamLocks(),
+    );
     await service2.register<int>(channelId, streamId, session2);
 
     expect(
@@ -156,7 +166,10 @@ void main() {
 
   test('disposeAll tolerates a register landing mid-dispose (MIN-1)', () async {
     final repo = InMemoryEntryRepository();
-    final service = MaterializationService(entryRepository: repo);
+    final service = MaterializationService(
+      entryRepository: repo,
+      locks: StreamLocks(),
+    );
     await service.register<int>(channelId, streamId, _ThrowingMaterializer());
     await service.register<String>(
       channelId,

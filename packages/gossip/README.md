@@ -233,7 +233,7 @@ See `docs/adr/` for Architecture Decision Records explaining design choices.
 
 ## Threading Model
 
-**Important:** All `Coordinator` operations must run in the same Dart isolate. The library uses no locks or synchronization primitives. Accessing a coordinator from multiple isolates will cause data corruption.
+**Important:** All `Coordinator` operations must run in the same Dart isolate. The library uses no thread synchronisation and no OS-level locks (only in-isolate async locks that order concurrent operations on one stream or channel). Accessing a coordinator from multiple isolates will cause data corruption.
 
 ## Design Targets
 

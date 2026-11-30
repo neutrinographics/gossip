@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/hlc.dart';
@@ -87,13 +88,63 @@ LogEntry _entry(int physicalMs, {int logical = 0, int payloadByte = 0}) {
 void main() {
   late InMemoryEntryRepository entryRepo;
   late MaterializationService service;
+  late StreamLocks locks;
   final channelId = ChannelId('ch1');
   final streamId = StreamId('s1');
 
   setUp(() {
     entryRepo = InMemoryEntryRepository();
-    service = MaterializationService(entryRepository: entryRepo);
+    locks = StreamLocks();
+    service = MaterializationService(entryRepository: entryRepo, locks: locks);
   });
+
+  group(
+    'MaterializationService first-use initialisation and the stream lock',
+    () {
+      test('a first-use initialisation waits for the stream lock', () async {
+        final materializer = CursorAwareMaterializer();
+        await service.register(channelId, streamId, materializer);
+        final release = Completer<void>();
+        final held = locks.withStream(
+          channelId,
+          streamId,
+          () => release.future,
+        );
+
+        final pending = service.getState<int>(channelId, streamId);
+        await pumpEventQueue();
+        expect(materializer.initialCallCount, 0);
+
+        release.complete();
+        await held;
+        expect(await pending, 100);
+        expect(materializer.initialCallCount, 1);
+      });
+
+      test(
+        'a first-use initialisation parked behind a disposal answers null',
+        () async {
+          final materializer = CursorAwareMaterializer();
+          await service.register(channelId, streamId, materializer);
+          final release = Completer<void>();
+          final held = locks.withStream(
+            channelId,
+            streamId,
+            () => release.future,
+          );
+
+          final pending = service.getState<int>(channelId, streamId);
+          await pumpEventQueue();
+          await service.discardChannel(channelId);
+
+          release.complete();
+          await held;
+          expect(await pending, isNull);
+          expect(materializer.initialCallCount, 0);
+        },
+      );
+    },
+  );
 
   group('MaterializationService', () {
     group('register and getState basics', () {
@@ -464,11 +515,11 @@ void main() {
         expect(author, equals('node'));
       });
 
-      test('disposeChannel disposes all types for the channel', () async {
+      test('discardChannel discards all types for the channel', () async {
         service.register(channelId, streamId, CountMaterializer());
         service.register(channelId, streamId, LastAuthorMaterializer());
 
-        await service.disposeChannel(channelId);
+        await service.discardChannel(channelId);
 
         expect(service.getStateStream<int>(channelId, streamId), isNull);
         expect(service.getStateStream<String>(channelId, streamId), isNull);
@@ -476,11 +527,11 @@ void main() {
     });
 
     group('dispose', () {
-      test('disposeChannel closes stream controllers for channel', () async {
+      test('discardChannel closes stream controllers for channel', () async {
         service.register(channelId, streamId, CountMaterializer());
         final stream = service.getStateStream<int>(channelId, streamId)!;
 
-        await service.disposeChannel(channelId);
+        await service.discardChannel(channelId);
 
         // After disposal, getStateStream returns null (entry removed)
         expect(service.getStateStream<int>(channelId, streamId), isNull);
@@ -491,12 +542,12 @@ void main() {
         await completer.future;
       });
 
-      test('disposeChannel does not affect other channels', () async {
+      test('discardChannel does not affect other channels', () async {
         final otherChannelId = ChannelId('ch2');
         service.register(channelId, streamId, CountMaterializer());
         service.register(otherChannelId, streamId, CountMaterializer());
 
-        await service.disposeChannel(channelId);
+        await service.discardChannel(channelId);
 
         expect(service.getStateStream<int>(channelId, streamId), isNull);
         expect(

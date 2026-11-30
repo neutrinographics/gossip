@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:gossip/src/sync/application/channel_service.dart';
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
+import 'package:gossip/src/sync/application/stream_locks.dart';
 import 'package:gossip/src/sync/domain/aggregates/channel_aggregate.dart';
 import 'package:gossip/src/sync/domain/interfaces/retention_policy.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
@@ -80,13 +81,16 @@ void main() {
       localNode = NodeId('node1');
       channelRepo = InMemoryChannelRepository();
       entryRepo = InMemoryEntryRepository();
+      final locks = StreamLocks();
       channelService = ChannelService(
+        locks: locks,
         localNode: localNode,
         localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
         channelRepository: channelRepo,
         entryRepository: entryRepo,
         materializationService: MaterializationService(
           entryRepository: entryRepo,
+          locks: locks,
         ),
       );
 
