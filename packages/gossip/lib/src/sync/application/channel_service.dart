@@ -98,6 +98,8 @@ class ChannelService {
   /// Dedicated service for materializer orchestration.
   final MaterializationService? _materializationService;
 
+  /// Shared with the materialization service so that every writer of a
+  /// stream observes the same exclusion.
   final StreamLocks _locks;
 
   ChannelService({
@@ -381,13 +383,8 @@ class ChannelService {
     );
   }
 
-  /// Per-stream chain of pending appends (see [appendEntry]).
-  ///
-  /// Appends to the same stream share awaits between reading the latest
-  /// sequence and storing the entry, so unserialized concurrent appends
-  /// would allocate colliding sequence numbers — this chain is what
-  /// guarantees the serialization [appendEntry] promises.
-
+  /// The append body, run under the stream's lock so the sequence it reads
+  /// is the one it stores.
   Future<void> _appendEntryNow(
     ChannelId channelId,
     StreamId streamId,
