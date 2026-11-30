@@ -949,6 +949,15 @@ class Coordinator {
     }
 
     _startCompaction();
+
+    // A channel created between the first load and the transition above was
+    // not pushed to the engine (createChannel pushes only while running), so
+    // it would go ungossiped until the next restart.
+    if (_gossipEngine != null) {
+      final fresh = await _loadChannels();
+      if (epoch != _lifecycleEpoch || _state != SyncState.running) return;
+      _gossipEngine!.setChannels(fresh);
+    }
   }
 
   /// Stops the coordinator and ceases all synchronization.

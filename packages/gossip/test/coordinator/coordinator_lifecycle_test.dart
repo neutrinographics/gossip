@@ -14,6 +14,8 @@ import 'package:gossip/src/coordinator/sync_state.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_message_port.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_time_port.dart';
 import 'package:gossip/src/shared/domain/interfaces/message_port.dart';
+import 'package:gossip/src/sync/domain/aggregates/channel_aggregate.dart';
+import 'package:gossip/src/sync/domain/interfaces/channel_repository.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_channel_repository.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository.dart';
 import 'package:gossip/src/membership/infrastructure/in_memory_peer_repository.dart';
@@ -44,6 +46,54 @@ const _fastNetworkConfig = CoordinatorConfig(
   pingTimeout: Duration(milliseconds: 50),
   startupGracePeriod: Duration.zero,
 );
+
+/// Reads the ids immediately, then parks the answer on [gate] — so the
+/// listing is the repository's state at the call, not at the release.
+/// Only the listing [parkNth] names parks; the rest answer at once.
+class _ParkedListIdsRepository implements ChannelRepository {
+  _ParkedListIdsRepository(this._inner);
+
+  final InMemoryChannelRepository _inner;
+  final _parkedCalls = <int>{};
+  final gate = Completer<void>();
+  final _parked = <int, Completer<void>>{};
+  var _calls = 0;
+
+  /// Parks the [n]th listing from now (1 is the next one) and returns a
+  /// future that completes once it is parked.
+  Future<void> parkNth(int n) {
+    final call = _calls + n;
+    _parkedCalls.add(call);
+    return (_parked[call] ??= Completer<void>()).future;
+  }
+
+  @override
+  Future<List<ChannelId>> listIds() async {
+    final call = ++_calls;
+    final ids = await _inner.listIds();
+    (_parked[call] ??= Completer<void>()).complete();
+    if (_parkedCalls.contains(call)) await gate.future;
+    return ids;
+  }
+
+  @override
+  Future<ChannelAggregate?> findById(ChannelId id) => _inner.findById(id);
+
+  @override
+  Future<void> save(ChannelAggregate channel) => _inner.save(channel);
+
+  @override
+  Future<void> delete(ChannelId id) => _inner.delete(id);
+
+  @override
+  Future<bool> exists(ChannelId id) => _inner.exists(id);
+
+  @override
+  Future<int> get count => _inner.count;
+
+  @override
+  Future<void> clearAll() => _inner.clearAll();
+}
 
 void main() {
   final localNode = NodeId('local');
@@ -103,6 +153,73 @@ void main() {
         );
       },
     );
+  });
+
+  group('Coordinator start channel visibility', () {
+    test("a channel created during start's channel load is gossiped without a "
+        'restart', () async {
+      final bus = InMemoryMessageBus();
+      final timePort = InMemoryTimePort();
+      final repository = _ParkedListIdsRepository(InMemoryChannelRepository());
+      final coordinator = await createTestCoordinator(
+        bus: bus,
+        timePort: timePort,
+        config: _fastNetworkConfig,
+        channelRepository: repository,
+      );
+
+      final peerId = NodeId('peer1');
+      final peerPort = InMemoryMessagePort(peerId, bus);
+      final codec = SyncMessageCodec(wireVersion: WireVersion.v2);
+      final digests = <DigestRequest>[];
+      final sub = peerPort.incoming.listen((msg) {
+        final decoded = codec.decode(msg.bytes);
+        if (decoded is DigestRequest) digests.add(decoded);
+      });
+      addTearDown(sub.cancel);
+      addTearDown(peerPort.close);
+      await coordinator.addPeer(peerId);
+
+      final parked = repository.parkNth(1);
+      final startFuture = coordinator.start();
+      await parked;
+
+      final channelId = ChannelId('created-during-start');
+      final channel = await coordinator.createChannel(channelId);
+      await channel.getOrCreateStream(StreamId('s1'));
+
+      repository.gate.complete();
+      await startFuture;
+
+      for (var i = 0; i < 3; i++) {
+        await timePort.advance(const Duration(milliseconds: 101));
+        await pumpEventQueue();
+      }
+
+      expect(digests, isNotEmpty, reason: 'gossip rounds should have fired');
+      expect(digests.last.namedChannels, contains(channelId));
+    });
+
+    test('a stop() during start\'s second channel load wins', () async {
+      final repository = _ParkedListIdsRepository(InMemoryChannelRepository());
+      final coordinator = await createTestCoordinator(
+        bus: InMemoryMessageBus(),
+        timePort: InMemoryTimePort(),
+        config: _fastNetworkConfig,
+        channelRepository: repository,
+      );
+
+      final parked = repository.parkNth(2);
+      final startFuture = coordinator.start();
+      await parked;
+      await coordinator.stop();
+      repository.gate.complete();
+      await startFuture;
+
+      expect(coordinator.state, equals(SyncState.stopped));
+      expect(coordinator.gossipEngineForTesting!.isRunning, isFalse);
+      expect(recordedErrorsOf(coordinator), isEmpty);
+    });
   });
 
   group('Coordinator pause/resume channel visibility', () {
