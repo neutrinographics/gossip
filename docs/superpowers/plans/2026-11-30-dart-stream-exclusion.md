@@ -289,7 +289,7 @@ git commit -m "The engine forgets a channel's pulls, gaps, stalled ranges and bu
 
 **Files:**
 - Modify: `lib/src/sync/application/delta_merger.dart` (constructor gains `required StreamLocks locks` and `required ChannelRepository channelRepository`; `merge` uses `locks.withStream`; in-span existence re-check; delete `_mergeChain`)
-- Modify: `lib/src/sync/application/gossip_engine.dart` (constructor gains `required StreamLocks streamLocks`, `required ChannelRepository channelRepository`; passes both to the merger)
+- Modify: `lib/src/sync/application/gossip_engine.dart` (constructor gains `required StreamLocks locks`, `required ChannelRepository channelRepository`; passes both to the merger)
 - Modify: `test/sync/application/gossip_engine_test_harness.dart` and every other `GossipEngine(` site (33 total; most go through the harness) and `test/sync/application/delta_merger_test.dart`'s construction
 - Modify: `lib/src/coordinator/coordinator.dart` (`Coordinator.create` passes the shared `StreamLocks` and `cachedChannelRepo`)
 - Test: `test/sync/application/delta_merger_test.dart` (add)
