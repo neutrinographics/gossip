@@ -145,6 +145,17 @@ publish under the existing pub.dev `gossip` name must version above the old
   at the next backed-off round. Creating a channel that already exists,
   removing one, and pausing are not news (resuming already is: a restart
   resets the pace). No wire change.
+- Every write to a stream now runs under that stream's lock (an append, a
+  compaction, a state reset, an inbound merge and the materializer fold
+  inside each), and channel changes run under the channel's lock; removing a
+  channel holds both for the whole teardown. **New contract for
+  `StateMaterializer` authors:** `initial()` and `save()` run while the
+  stream's lock is held, and the lock is not re-entrant. Awaiting, from
+  either, a write to the same stream (`append`), `resetState`, `compact`, a
+  first-use `getState` of the same stream, or any channel-level call
+  (`createStream`, `addMember`, `removeChannel`, …) hangs silently — the
+  first waits on itself, the second takes the locks in the reverse order and
+  can deadlock against a removal. Start such work without awaiting it.
 
 ### Added
 
