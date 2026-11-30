@@ -7,6 +7,7 @@ import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/version_vector.dart';
 import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 import 'package:gossip/src/shared/domain/value_objects/hlc.dart';
+import 'package:gossip/src/shared/domain/value_objects/identifiers.dart';
 import 'package:gossip/src/shared/domain/value_objects/wire_types.dart';
 import 'package:gossip/src/shared/domain/value_objects/wire_version.dart';
 import 'package:gossip/src/membership/domain/messages/ping.dart';
@@ -555,12 +556,15 @@ void main() {
 
           final encoded = v2Codec.encode(
             DeltaResponse(
-              sender: NodeId('peer2'),
-              channelId: ChannelId('ch1'),
-              streamId: StreamId('s1'),
+              // Every name at the identifier bound: the cap is derived for
+              // the widest names, so shorter ones would leave slack that
+              // hides an allowance too small for a real fleet's ids.
+              sender: NodeId('a' * Identifiers.maxBytes),
+              channelId: ChannelId('a' * Identifiers.maxBytes),
+              streamId: StreamId('a' * Identifiers.maxBytes),
               entries: [
                 LogEntry(
-                  author: NodeId('a' * 64), // longer than a UUID
+                  author: NodeId('a' * Identifiers.maxBytes),
                   sequence: 1 << 40,
                   timestamp: Hlc(281474976710655, 65535), // max HLC fields
                   payload: Uint8List.fromList(
@@ -588,12 +592,15 @@ void main() {
 
           final encoded = v1Codec.encode(
             DeltaResponse(
-              sender: NodeId('peer2'),
-              channelId: ChannelId('ch1'),
-              streamId: StreamId('s1'),
+              // Every name at the identifier bound: the cap is derived for
+              // the widest names, so shorter ones would leave slack that
+              // hides an allowance too small for a real fleet's ids.
+              sender: NodeId('a' * Identifiers.maxBytes),
+              channelId: ChannelId('a' * Identifiers.maxBytes),
+              streamId: StreamId('a' * Identifiers.maxBytes),
               entries: [
                 LogEntry(
-                  author: NodeId('a' * 64), // longer than a UUID
+                  author: NodeId('a' * Identifiers.maxBytes),
                   sequence: 1 << 40,
                   timestamp: Hlc(281474976710655, 65535), // max HLC fields
                   // All-0xFF payload bytes: every int-list element is
