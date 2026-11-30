@@ -171,22 +171,56 @@ class ChannelService {
     return events;
   }
 
-  /// Removes a channel and all its associated data.
+  /// Removes a channel and everything this node holds for it locally:
+  /// entries, materializer state and the aggregate. Peers keep their own
+  /// copies — this is not a way to revoke a channel mesh-wide.
   ///
-  /// This is entirely local: it deletes this node's copy of the channel,
-  /// its entries, and its materializer state. Peers that still hold the
-  /// channel are unaffected — they keep replicating its entries among
-  /// themselves — so this is not a way to delete data mesh-wide or revoke
-  /// access.
+  /// Holds the channel's lock and every one of its stream locks for the
+  /// whole span (see [StreamLocks.withStreams]), so a concurrent
+  /// [appendEntry], [compactStream] or inbound merge on one of its streams
+  /// cannot land between the clear and the delete: it either finishes first
+  /// and is then cleared like anything else in the store, or it queues
+  /// behind this call's lock and, once resumed, finds its own stream gone.
   ///
-  /// Used when: Local node leaves or deletes a channel.
+  /// Emits [ChannelRemoved] once the aggregate is gone; a channel that did
+  /// not exist emits nothing, forgets nothing and returns false. This is the
+  /// one command the aggregate cannot announce from inside itself — the
+  /// carrier of the announcement is what is being destroyed — so the service
+  /// raises this event directly.
   ///
-  /// Emits [ChannelRemoved] once the aggregate is deleted; emits nothing
-  /// for a channel that didn't exist.
+  /// ## Forgetting the channel is part of the removal
   ///
-  /// Returns true if the channel was removed, false if it didn't exist.
-  Future<bool> removeChannel(ChannelId channelId) async {
-    if (_channelRepository == null) {
+  /// [forget] drops whatever the caller holds about this channel outside
+  /// these repositories — for the coordinator, the gossip engine's
+  /// per-channel bookkeeping — and runs inside the span: after the aggregate
+  /// is gone, so nothing can still be holding the channel it is asked to
+  /// forget, and before [ChannelRemoved], so the announcement is still the
+  /// last thing a removal does and no subscriber can act on the event ahead
+  /// of the forgetting that belongs to it.
+  ///
+  /// Called after this method instead, it would be a separate step with the
+  /// channel lock already free — and a creation of the same id, which needs
+  /// that lock, could complete in between and have its own fresh state
+  /// dropped by a clear meant for the channel that used to hold the id.
+  /// Inside the span no creation can interleave: it is queued for the lock
+  /// this call holds.
+  ///
+  /// [forget] therefore carries [onEvent]'s contract: it is synchronous and
+  /// must not throw, and nothing it starts may wait for this channel's or
+  /// its streams' locks, which are held around it. It has no default,
+  /// because a caller that keeps per-channel state of its own has to say
+  /// so; one that keeps none passes an empty function.
+  ///
+  /// The materializers are disposed first, so a read or fold that queued
+  /// behind this span finds no state; the event's stamp is taken where it is
+  /// emitted, inside the span, so it reads as the moment the channel was
+  /// actually gone.
+  Future<bool> removeChannel(
+    ChannelId channelId, {
+    required void Function(ChannelId) forget,
+  }) async {
+    final channelRepository = _channelRepository;
+    if (channelRepository == null) {
       _emitError(
         StorageSyncError(
           SyncErrorType.storageFailure,
@@ -197,22 +231,18 @@ class ChannelService {
       return false;
     }
 
-    final channel = await _channelRepository.findById(channelId);
-    if (channel == null) {
-      return false;
-    }
-
-    if (_entryRepository != null) {
-      await _entryRepository.clearChannel(channelId);
-    }
-
-    await _materializationService?.disposeChannel(channelId);
-
-    await _channelRepository.delete(channelId);
-
-    _emitEvents([ChannelRemoved(channelId, occurredAt: DateTime.now())]);
-
-    return true;
+    return _locks.withChannel(channelId, () async {
+      final channel = await channelRepository.findById(channelId);
+      if (channel == null) return false;
+      await _locks.withStreams(channelId, channel.streamIds, () async {
+        await _materializationService?.disposeChannel(channelId);
+        await _entryRepository?.clearChannel(channelId);
+        await channelRepository.delete(channelId);
+        forget(channelId);
+        _emitEvents([ChannelRemoved(channelId, occurredAt: DateTime.now())]);
+      });
+      return true;
+    });
   }
 
   /// Adds a peer to the channel's member set.
@@ -567,7 +597,9 @@ class ChannelService {
 
   /// Folds merged entries into the materializer for a stream.
   ///
-  /// Called by Coordinator after entries are merged from a peer.
+  /// Called by Coordinator after entries are merged from a peer, from inside
+  /// the merge's stream span; it takes no lock of its own, since the lock is
+  /// not re-entrant, and must not be called outside such a span.
   Future<void> foldMergedEntries(
     ChannelId channelId,
     StreamId streamId,

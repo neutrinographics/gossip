@@ -91,7 +91,7 @@ void main() {
       await service.createChannel(channelId);
       emitted.clear();
 
-      final removed = await service.removeChannel(channelId);
+      final removed = await service.removeChannel(channelId, forget: (_) {});
 
       expect(removed, isTrue);
       final removedEvents = emitted.whereType<ChannelRemoved>().toList();
@@ -100,7 +100,10 @@ void main() {
     });
 
     test('removeChannel on a nonexistent channel emits nothing', () async {
-      final removed = await service.removeChannel(ChannelId('missing'));
+      final removed = await service.removeChannel(
+        ChannelId('missing'),
+        forget: (_) {},
+      );
 
       expect(removed, isFalse);
       expect(emitted, isEmpty);

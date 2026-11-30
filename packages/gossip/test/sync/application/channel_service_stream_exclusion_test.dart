@@ -1,19 +1,36 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:gossip/src/membership/domain/aggregates/peer_registry.dart';
+import 'package:gossip/src/shared/domain/errors/sync_error.dart';
 import 'package:gossip/src/shared/domain/events/domain_event.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
+import 'package:gossip/src/shared/domain/value_objects/hlc.dart';
 import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 import 'package:gossip/src/shared/domain/value_objects/node_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
+import 'package:gossip/src/shared/domain/value_objects/version_vector.dart';
+import 'package:gossip/src/shared/domain/value_objects/wire_version.dart';
 import 'package:gossip/src/shared/infrastructure/in_memory_local_node_repository.dart';
+import 'package:gossip/src/shared/infrastructure/in_memory_message_port.dart';
+import 'package:gossip/src/shared/infrastructure/in_memory_time_port.dart';
 import 'package:gossip/src/sync/application/channel_service.dart';
+import 'package:gossip/src/sync/application/gossip_engine.dart';
 import 'package:gossip/src/sync/application/materialization/materialization_service.dart';
 import 'package:gossip/src/sync/application/stream_locks.dart';
+import 'package:gossip/src/sync/domain/aggregates/stalled_range_registry.dart';
+import 'package:gossip/src/sync/domain/entities/pull_request.dart';
 import 'package:gossip/src/sync/domain/events/sync_events.dart';
 import 'package:gossip/src/sync/domain/interfaces/retention_policy.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
+import 'package:gossip/src/sync/domain/messages/delta_response.dart';
+import 'package:gossip/src/sync/domain/messages/digest_response.dart';
+import 'package:gossip/src/sync/domain/value_objects/channel_digest.dart';
+import 'package:gossip/src/sync/domain/value_objects/stream_digest.dart';
+import 'package:gossip/src/sync/infrastructure/in_memory_channel_repository.dart';
 import 'package:gossip/src/sync/infrastructure/in_memory_entry_repository.dart';
+import 'package:gossip/src/sync/infrastructure/membership_peer_directory.dart';
+import 'package:gossip/src/sync/infrastructure/sync_message_codec.dart';
 import 'package:test/test.dart';
 
 import '../../support/parking_entry_repository.dart';
@@ -22,11 +39,18 @@ import '../../support/snapshot_channel_repository.dart';
 /// Mirrors gossip-kt's `ChannelServiceConcurrencyTest`: each case parks one
 /// call inside a repository, issues the competing call, and shows the second
 /// waits for the first rather than interleaving with it.
+///
+/// Kotlin pins with no Dart twin, because a Dart future cannot be cancelled:
+/// an append cancelled inside the fold still publishes its committed entry; a
+/// removal cancelled while it waits on a fold destroys nothing; a removal
+/// cancelled after its wait still finishes destroying the channel; a
+/// registration attempted during a removal's wait does not survive it.
 void main() {
   final localNode = NodeId('local');
   final channelId = ChannelId('ch1');
   final streamId = StreamId('s1');
   final events = <DomainEvent>[];
+  final errors = <SyncError>[];
 
   late InMemoryEntryRepository inner;
   late ParkingEntryRepository entries;
@@ -36,6 +60,7 @@ void main() {
 
   setUp(() {
     events.clear();
+    errors.clear();
     inner = InMemoryEntryRepository();
     entries = ParkingEntryRepository(inner);
     channels = SnapshotChannelRepository();
@@ -51,6 +76,7 @@ void main() {
       ),
       locks: locks,
       onEvent: events.add,
+      onError: errors.add,
     );
   });
 
@@ -170,6 +196,369 @@ void main() {
     await Future.wait([first, joiner]);
 
     expect(await service.hasStream(channelId, streamId), isTrue);
+  });
+  test('compactAll reports nothing when a removal takes the channel between '
+      'the listing and the stream lock', () async {
+    await service.createChannel(channelId);
+    await service.createStream(
+      channelId,
+      streamId,
+      const CountBasedRetention(1),
+    );
+    for (var i = 0; i < 3; i++) {
+      await service.appendEntry(channelId, streamId, bytes(i));
+    }
+    events.clear();
+    errors.clear();
+
+    // Parked inside its span: the channel is still listed, so the pass finds
+    // it, and the stream's lock is held, so the pass waits for it.
+    final parked = entries.parkNext(ParkableOperation.clearChannel);
+    final removal = service.removeChannel(channelId, forget: (_) {});
+    await parked.arrived;
+    final compaction = service.compactAll();
+    // No signal marks a caller queued on a lock; settle the queue so the
+    // pass has listed the channel and reached the stream's lock.
+    await pumpEventQueue();
+
+    parked.release();
+    await Future.wait([removal, compaction]);
+
+    expect(errors, isEmpty, reason: 'a stream a removal won is not an error');
+    expect(
+      events.whereType<StreamCompacted>(),
+      isEmpty,
+      reason: 'nothing was compacted in a channel the removal took',
+    );
+    expect(await inner.entryCount(channelId, streamId), 0);
+  });
+
+  test('a channel with many streams is removed and its stream locks are all '
+      'released', () async {
+    await service.createChannel(channelId);
+    // Registered straight on the aggregate: one save instead of 500.
+    final channel = (await channels.findById(channelId))!;
+    final streams = [for (var i = 0; i < 500; i++) StreamId('stream-$i')];
+    for (final id in streams) {
+      channel.createStream(
+        id,
+        const KeepAllRetention(),
+        occurredAt: DateTime.now(),
+      );
+    }
+    channel.takeUncommittedEvents();
+    await channels.save(channel);
+
+    expect(await service.removeChannel(channelId, forget: (_) {}), isTrue);
+
+    // A lock the removal failed to release would hold this wait forever.
+    await Future.wait([
+      for (final id in streams) locks.withStream(channelId, id, () async {}),
+    ]).timeout(const Duration(seconds: 5));
+  });
+
+  test('the engine forgets a removed channel while a recreation of it is '
+      'still queued', () async {
+    await service.createChannel(channelId);
+    await service.createStream(channelId, streamId, const KeepAllRetention());
+    events.clear();
+    final seenByForget = <List<Type>>[];
+
+    final parked = entries.parkNext(ParkableOperation.clearChannel);
+    final removal = service.removeChannel(
+      channelId,
+      forget: (_) => seenByForget.add([for (final e in events) e.runtimeType]),
+    );
+    await parked.arrived;
+    // Queues on the channel lock the removal holds.
+    final recreation = service.createChannel(channelId);
+
+    parked.release();
+    await Future.wait([removal, recreation]);
+
+    expect(
+      seenByForget,
+      [<Type>[]],
+      reason:
+          'the forget runs once, before the removal is announced and while '
+          'the recreation is still queued',
+    );
+    expect(events.map((e) => e.runtimeType), [ChannelRemoved, ChannelCreated]);
+  });
+
+  test('removing a channel with no streams clears the engine', () async {
+    await service.createChannel(channelId);
+    final forgotten = <ChannelId>[];
+
+    expect(
+      await service.removeChannel(channelId, forget: forgotten.add),
+      isTrue,
+    );
+    expect(forgotten, [channelId]);
+
+    expect(
+      await service.removeChannel(channelId, forget: forgotten.add),
+      isFalse,
+    );
+    expect(forgotten, [
+      channelId,
+    ], reason: 'a channel that does not exist has nothing to forget');
+  });
+
+  group('against the engine, over the real channel repository', () {
+    final peerId = NodeId('peer');
+    late InMemoryChannelRepository realChannels;
+    late ChannelService realService;
+    late StalledRangeRegistry stalledRanges;
+    late GossipEngine engine;
+    late List<String> merged;
+    ParkedCall? parkNextMerge;
+
+    setUp(() async {
+      realChannels = InMemoryChannelRepository();
+      stalledRanges = StalledRangeRegistry();
+      merged = [];
+      parkNextMerge = null;
+      realService = ChannelService(
+        localNode: localNode,
+        localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
+        channelRepository: realChannels,
+        entryRepository: entries,
+        materializationService: MaterializationService(
+          entryRepository: entries,
+          locks: locks,
+        ),
+        locks: locks,
+        onEvent: events.add,
+        onError: errors.add,
+      );
+      final peers = PeerRegistry(localNode: localNode)
+        ..addPeer(peerId, occurredAt: DateTime.now());
+      final bus = InMemoryMessageBus();
+      InMemoryMessagePort(peerId, bus);
+      engine = GossipEngine(
+        codec: SyncMessageCodec(wireVersion: WireVersion.v2),
+        localNode: localNode,
+        peerDirectory: MembershipPeerDirectory(peers),
+        entryRepository: entries,
+        channelRepository: realChannels,
+        locks: locks,
+        timePort: InMemoryTimePort(),
+        messagePort: InMemoryMessagePort(localNode, bus),
+        localNodeRepository: InMemoryLocalNodeRepository(nodeId: localNode),
+        stalledRanges: stalledRanges,
+        onError: errors.add,
+        onEntriesMerged: (channel, stream, mergedEntries, outOfOrder) async {
+          final park = parkNextMerge;
+          parkNextMerge = null;
+          if (park != null) await park.park();
+          merged.addAll(mergedEntries.map((e) => '${e.author}:${e.sequence}'));
+        },
+      );
+
+      await realService.createChannel(channelId);
+      await realService.createStream(
+        channelId,
+        streamId,
+        const KeepAllRetention(),
+      );
+      // The engine's map is refreshed by the coordinator only after a
+      // removal returns, so it still names the channel throughout.
+      engine.setChannels({
+        channelId: (await realChannels.findById(channelId))!,
+      });
+      events.clear();
+      errors.clear();
+    });
+
+    LogEntry fromPeer(int sequence) => LogEntry(
+      author: peerId,
+      sequence: sequence,
+      timestamp: Hlc(9000 + sequence, 0),
+      payload: Uint8List.fromList([sequence]),
+    );
+
+    Future<PullRequest> armPull(VersionVector peerVersion) async {
+      final issued = await engine.handleDigestResponse(
+        DigestResponse(
+          sender: peerId,
+          digests: [
+            ChannelDigest(
+              channelId: channelId,
+              streams: [StreamDigest(streamId: streamId, version: peerVersion)],
+            ),
+          ],
+        ),
+      );
+      return issued.single;
+    }
+
+    test(
+      'an inbound floor adoption racing removeChannel cannot outlive the clear',
+      () async {
+        final pull = await armPull(VersionVector({peerId: 9}));
+
+        final parked = entries.parkNext(ParkableOperation.adoptVersionFloor);
+        final merge = engine.handleDeltaResponse(
+          DeltaResponse(
+            sender: peerId,
+            channelId: channelId,
+            streamId: streamId,
+            entries: const [],
+            floor: VersionVector({peerId: 7}),
+            inReplyTo: pull.id,
+          ),
+        );
+        await parked.arrived;
+        final removal = realService.removeChannel(
+          channelId,
+          forget: engine.clearPendingForChannel,
+        );
+        // Room for the removal to run, or to queue behind the stream lock.
+        await pumpEventQueue();
+
+        parked.release();
+        await Future.wait([merge, removal]);
+
+        expect(
+          (await inner.getVersionVector(channelId, streamId)).entries,
+          isEmpty,
+          reason: 'the removal stands: no high-water mark survives it',
+        );
+        expect(
+          (await inner.getCompactionFloor(channelId, streamId)).entries,
+          isEmpty,
+          reason: 'and no floor survives it either',
+        );
+      },
+    );
+
+    test('a continuation decided inside a merge keeps nothing in flight '
+        'across a removal that follows', () async {
+      final pull = await armPull(VersionVector({peerId: 5}));
+
+      // Held after the batch is applied and before the continuation is
+      // decided: the window an unlocked removal used to run in.
+      final parked = parkNextMerge = ParkedCall();
+      final merge = engine.handleDeltaResponse(
+        DeltaResponse(
+          sender: peerId,
+          channelId: channelId,
+          streamId: streamId,
+          entries: [fromPeer(1)],
+          hasMore: true,
+          inReplyTo: pull.id,
+        ),
+      );
+      await parked.arrived;
+      final removal = realService.removeChannel(
+        channelId,
+        forget: engine.clearPendingForChannel,
+      );
+      // Room for the removal to run, or to queue behind the stream lock.
+      await pumpEventQueue();
+
+      parked.release();
+      final (continuation, _) = await (merge, removal).wait;
+
+      expect(
+        continuation,
+        isNotNull,
+        reason: 'the merge decided on a continuation, so one was issued',
+      );
+      expect(
+        engine.outstandingPullCount,
+        0,
+        reason: 'no continuation survives the removal that followed it',
+      );
+    });
+
+    test(
+      'a pull planned into a removal takes no mark and merges nothing',
+      () async {
+        // An answer that would merge its first entry and mark the hole after
+        // it stalled, were it merged.
+        DeltaResponse answerTo(PullRequest pull) => DeltaResponse(
+          sender: peerId,
+          channelId: channelId,
+          streamId: streamId,
+          entries: [fromPeer(1), fromPeer(3)],
+          inReplyTo: pull.id,
+        );
+        VersionVector stalledShape() => stalledRanges.shapeSince(
+          peerId,
+          channelId,
+          streamId,
+          VersionVector.empty,
+          nowMs: 0,
+        );
+
+        final parked = entries.parkNext(ParkableOperation.clearChannel);
+        final removal = realService.removeChannel(
+          channelId,
+          forget: engine.clearPendingForChannel,
+        );
+        await parked.arrived;
+
+        // Planned while the removal holds the stream, from the engine's map
+        // that still names the channel; its answer queues on the stream.
+        final duringSpan = engine.handleDeltaResponse(
+          answerTo(await armPull(VersionVector({peerId: 3}))),
+        );
+        parked.release();
+        await Future.wait([removal, duringSpan]);
+
+        expect(merged, isEmpty, reason: 'the answer found the stream gone');
+        expect(errors, isEmpty, reason: 'and its hole was never diagnosed');
+
+        // The accepted residual: after the span and before the coordinator
+        // refreshes the engine's map, a round can still plan a pull for the
+        // channel. Its answer is turned away by the merge's own re-check.
+        await engine.handleDeltaResponse(
+          answerTo(await armPull(VersionVector({peerId: 3}))),
+        );
+
+        expect(
+          stalledShape(),
+          VersionVector.empty,
+          reason: 'a stream the removal took takes no stalled-range mark',
+        );
+        expect(merged, isEmpty, reason: 'and nothing is merged into it');
+        expect(await inner.getAll(channelId, streamId), isEmpty);
+        expect(errors, isEmpty);
+      },
+    );
+
+    test('an inbound merge racing removeChannel cannot land an entry after the '
+        'clear', () async {
+      final parked = entries.parkNext(ParkableOperation.appendAll);
+      final merge = engine.handleDeltaResponse(
+        DeltaResponse(
+          sender: peerId,
+          channelId: channelId,
+          streamId: streamId,
+          entries: [fromPeer(1)],
+        ),
+      );
+      await parked.arrived;
+      final removal = realService.removeChannel(
+        channelId,
+        forget: engine.clearPendingForChannel,
+      );
+      // Room for the removal to run, or to queue behind the stream lock.
+      await pumpEventQueue();
+
+      parked.release();
+      await Future.wait([merge, removal]);
+
+      expect(await realChannels.findById(channelId), isNull);
+      expect(
+        await inner.getAll(channelId, streamId),
+        isEmpty,
+        reason: 'the merge landed before the clear, which then took it',
+      );
+      expect(entries.applied, ['appendAll', 'clearChannel']);
+    });
   });
 }
 

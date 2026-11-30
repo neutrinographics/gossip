@@ -32,7 +32,13 @@ class ParkedCall {
 }
 
 /// The [EntryRepository] operations a [ParkingEntryRepository] can hold.
-enum ParkableOperation { append, appendAll, removeEntries }
+enum ParkableOperation {
+  append,
+  appendAll,
+  removeEntries,
+  clearChannel,
+  adoptVersionFloor,
+}
 
 /// An [EntryRepository] that delegates to another and can hold a chosen
 /// mutating call until the test releases it, to pin down interleavings.
@@ -125,7 +131,10 @@ class ParkingEntryRepository implements EntryRepository {
       _inner.clearStream(channel, stream);
 
   @override
-  Future<void> clearChannel(ChannelId channel) => _inner.clearChannel(channel);
+  Future<void> clearChannel(ChannelId channel) async {
+    await _passThrough(ParkableOperation.clearChannel);
+    await _inner.clearChannel(channel);
+  }
 
   @override
   Future<VersionVector> getVersionVector(ChannelId channel, StreamId stream) =>
@@ -142,7 +151,10 @@ class ParkingEntryRepository implements EntryRepository {
     ChannelId channel,
     StreamId stream,
     VersionVector floor,
-  ) => _inner.adoptVersionFloor(channel, stream, floor);
+  ) async {
+    await _passThrough(ParkableOperation.adoptVersionFloor);
+    await _inner.adoptVersionFloor(channel, stream, floor);
+  }
 
   @override
   Future<void> clearAll() => _inner.clearAll();

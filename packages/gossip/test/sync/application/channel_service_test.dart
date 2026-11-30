@@ -109,7 +109,7 @@ void main() {
         await service.createChannel(channelId);
         expect(await channelRepo.exists(channelId), isTrue);
 
-        final removed = await service.removeChannel(channelId);
+        final removed = await service.removeChannel(channelId, forget: (_) {});
 
         expect(removed, isTrue);
         expect(await channelRepo.exists(channelId), isFalse);
@@ -123,13 +123,16 @@ void main() {
 
         expect(await entryRepo.getAll(channelId, streamId), hasLength(2));
 
-        await service.removeChannel(channelId);
+        await service.removeChannel(channelId, forget: (_) {});
 
         expect(await entryRepo.getAll(channelId, streamId), isEmpty);
       });
 
       test('returns false for non-existent channel', () async {
-        final removed = await service.removeChannel(ChannelId('non-existent'));
+        final removed = await service.removeChannel(
+          ChannelId('non-existent'),
+          forget: (_) {},
+        );
 
         expect(removed, isFalse);
       });
@@ -145,7 +148,10 @@ void main() {
           channelRepository: null,
         );
 
-        final removed = await bareService.removeChannel(channelId);
+        final removed = await bareService.removeChannel(
+          channelId,
+          forget: (_) {},
+        );
 
         expect(removed, isFalse);
       });

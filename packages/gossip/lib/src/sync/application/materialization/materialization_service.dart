@@ -1,6 +1,5 @@
 import 'package:gossip/src/sync/domain/interfaces/entry_repository.dart';
 import 'package:gossip/src/sync/domain/interfaces/state_materializer.dart';
-import 'package:gossip/src/shared/domain/services/keyed_task_chain.dart';
 import 'package:gossip/src/shared/domain/value_objects/channel_id.dart';
 import 'package:gossip/src/shared/domain/value_objects/log_entry.dart';
 import 'package:gossip/src/shared/domain/value_objects/stream_id.dart';
@@ -22,18 +21,6 @@ class MaterializationService {
 
   final Map<(ChannelId, StreamId, Type), MaterializerState<dynamic>> _states =
       {};
-
-  /// Chain serializing all fold-engine operations (initialize, fold,
-  /// rebuild) per materializer. Operations have awaits between reading and
-  /// publishing state; running them concurrently lets a slow initialization
-  /// clobber a fold that completed meanwhile.
-  ///
-  /// Keyed by the [MaterializerState] instance itself (identity, not `==`)
-  /// — it has no `==` override, which is exactly right here: each
-  /// registration owns one long-lived state object, so identity is already
-  /// the correct notion of "same materializer" and there's nothing a
-  /// value-based `==` would add.
-  final KeyedTaskChain<MaterializerState<dynamic>> _ops = KeyedTaskChain();
 
   MaterializationService({
     required EntryRepository entryRepository,
@@ -74,6 +61,8 @@ class MaterializationService {
     final matState = _states[key];
     if (matState == null) return null;
     final registered = matState as MaterializerState<T>;
+    // A state whose disposal is under way has not left the registry yet.
+    if (registered.disposed) return null;
     if (registered.isInitialized) return registered.cachedState;
 
     return _locks.withStream(channelId, streamId, () async {
@@ -82,13 +71,9 @@ class MaterializationService {
       final current = _states[key] as MaterializerState<T>?;
       if (current == null || current.disposed) return null;
 
+      // A span queued ahead of this one may have initialized already.
       if (!current.isInitialized) {
-        await _ops.enqueue(current, () async {
-          // A queued-ahead operation may have initialized already.
-          if (!current.isInitialized) {
-            await _initialize<T>(current, channelId, streamId);
-          }
-        });
+        await _initialize<T>(current, channelId, streamId);
       }
       return current.cachedState;
     });
@@ -107,41 +92,44 @@ class MaterializationService {
   ///
   /// If [containsOutOfOrderEntries] is true, performs a full rebuild.
   /// Otherwise performs an incremental fold of only the new entries.
+  ///
+  /// Called only from inside the stream's span (an append's or a merge's),
+  /// which is what orders folds per materializer: every materializer of a
+  /// stream is folded inside that stream's span, so this service keeps no
+  /// chain of its own. It takes no lock, since the lock is not re-entrant.
   Future<void> foldEntries(
     ChannelId channelId,
     StreamId streamId,
     List<LogEntry> entries, {
     bool containsOutOfOrderEntries = false,
   }) async {
-    // Enqueue for ALL materializers before awaiting any: awaiting
+    // Start the fold for ALL materializers before awaiting any: awaiting
     // sequentially lets one throwing materializer starve its siblings of
     // the batch — their cursors then jump over it on the next successful
     // fold, a silent permanent divergence. Future.wait (non-eager) lets
     // every fold finish and still surfaces the first failure.
     final tasks = [
       for (final matState in _statesForStream(channelId, streamId).toList())
-        _ops.enqueue(
+        _foldForState(
           matState,
-          () => _foldForState(
-            matState,
-            channelId,
-            streamId,
-            entries,
-            containsOutOfOrderEntries: containsOutOfOrderEntries,
-          ),
+          channelId,
+          streamId,
+          entries,
+          containsOutOfOrderEntries: containsOutOfOrderEntries,
         ),
     ];
     await Future.wait(tasks);
   }
 
   /// Forces a full rebuild of all materializers for the stream.
+  ///
+  /// Called only from inside the stream's span (a reset's or a
+  /// compaction's), like [foldEntries]; every rebuild is started before any
+  /// is awaited for the same reason.
   Future<void> reset(ChannelId channelId, StreamId streamId) async {
     final tasks = [
       for (final matState in _statesForStream(channelId, streamId).toList())
-        _ops.enqueue(
-          matState,
-          () => _fullRebuild(matState, channelId, streamId),
-        ),
+        _fullRebuild(matState, channelId, streamId),
     ];
     await Future.wait(tasks);
   }
@@ -187,7 +175,7 @@ class MaterializationService {
     bool containsOutOfOrderEntries = false,
   }) async {
     if (!matState.isInitialized) {
-      // Operations are serialized per materializer and entries are stored
+      // Folds are serialized by the stream span and entries are stored
       // before foldEntries is called, so initialization's getAll() is
       // guaranteed to include [newEntries] — no separate fold needed.
       // BUT that guarantee only covers in-order batches: [_initialize]

@@ -582,7 +582,10 @@ class Coordinator {
       return false;
     }
 
-    final removed = await _channelService.removeChannel(channelId);
+    final removed = await _channelService.removeChannel(
+      channelId,
+      forget: (id) => _gossipEngine?.clearPendingForChannel(id),
+    );
     if (!removed) {
       return false;
     }
