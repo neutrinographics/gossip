@@ -162,6 +162,38 @@ void main() {
       }
       expect(selected, isNot(contains(ids[0])));
     });
+
+    test('a peer added mid-cycle waits for the next reshuffle, then is '
+        'selected exactly once', () {
+      final selector = ProbeTargetSelector(random: Random(11));
+      for (var i = 0; i < 3; i++) {
+        addPeer('peer$i');
+      }
+      NodeId next() => selector
+          .nextProbeTarget(
+            peerRegistry.probablePeers,
+            nowMs: timePort.nowMs,
+            freshnessWindow: Duration.zero,
+          )!
+          .id;
+
+      next(); // primes a cycle over the three original peers
+      final late = addPeer('peer3');
+
+      final restOfCycle = [next(), next()];
+      expect(
+        restOfCycle,
+        isNot(contains(late)),
+        reason: 'the joiner is not in the shuffled order until it reshuffles',
+      );
+
+      final nextCycle = [for (var i = 0; i < 4; i++) next()];
+      expect(
+        nextCycle.where((id) => id == late),
+        hasLength(1),
+        reason: 'the reshuffle takes the joiner in, once per cycle',
+      );
+    });
   });
 
   group('ProbeTargetSelector.nextProbeTarget probing hold', () {

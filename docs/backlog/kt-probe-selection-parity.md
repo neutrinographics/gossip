@@ -36,6 +36,7 @@ with it — the extraction is what makes the behavior reviewable.
 
 ## Related
 
+- **Done 2026-11-30** (gossip-kt PR #28): kt walks a shuffled cycle like Dart — `ProbeCycle` (order + position, invariant in its constructor) held on `ProbeSelection`, `ProbeTargetSelector.nextProbeTarget` a pure `Transition`, the detector's `selectRandomPeer` renamed to Dart's `nextProbeTarget`. Dart's four round-robin pins are ported, and both twins now pin that a peer added mid-cycle waits for the next reshuffle. The helper adoptions needed nothing: kt already has `Jitter.kt`, and Dart's `clampDuration` is Kotlin's `coerceIn`.
 - Structural half done 2026-09-02 (gossip-kt PR #7): kt now has a
   `ProbeTargetSelector` with Dart's name and home, random pick kept, plus
   the timing policy objects; this item is now the fair-rotation cursor and
