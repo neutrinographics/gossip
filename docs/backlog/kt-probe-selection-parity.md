@@ -8,9 +8,10 @@ When a device checks its neighbours' health, *which* neighbour it checks next
 matters. The Dart library rotates through peers fairly (a shuffled cursor, so
 every peer is probed on a predictable cadence and none is starved), holds off
 re-probing a peer that is already being probed, and keeps the timing rules in
-small named policy objects. The Kotlin library picks a random peer each round
-— statistically similar, but a peer can go unprobed for a long unlucky
-stretch — and inlines its timing logic in the detector.
+small named policy objects. The Kotlin library picked a random peer each round
+— statistically similar, but a peer could go unprobed for a long unlucky
+stretch — and inlined its timing logic in the detector. Both halves are now
+done (see Related).
 
 This item ports the fair rotation and the policy extraction, and folds in two
 small adjacent parity gaps in the same area: the detector's own note that it
@@ -36,6 +37,7 @@ with it — the extraction is what makes the behavior reviewable.
 
 ## Related
 
+- **Done 2026-11-30** (gossip-kt PR #28): kt walks a shuffled cycle like Dart — `ProbeCycle` (order + position, invariant in its constructor) held on `ProbeSelection`, `ProbeTargetSelector.nextProbeTarget` a pure `Transition`, the detector's `selectRandomPeer` renamed to Dart's `nextProbeTarget`. Dart's four round-robin pins are ported, and both twins now pin that a peer added mid-cycle waits for the next reshuffle. The helper adoptions needed nothing: kt already has `Jitter.kt`, and Dart's `clampDuration` is Kotlin's `coerceIn`. The detector's receive-path note was already settled: kt's `FailureDetector` collects its own `incoming` frames, as Dart's subscribes on its own.
 - Structural half done 2026-09-02 (gossip-kt PR #7): kt now has a
   `ProbeTargetSelector` with Dart's name and home, random pick kept, plus
   the timing policy objects; this item is now the fair-rotation cursor and
