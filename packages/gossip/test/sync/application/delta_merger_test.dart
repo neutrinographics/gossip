@@ -369,6 +369,33 @@ void main() {
         expect(h.errors, hasLength(3));
       },
     );
+
+    test(
+      'clearReportedGapsForChannel clears that channel\'s reported gaps only',
+      () async {
+        final h = build();
+
+        await h.merger.merge(
+          deltaOf([entryOf(authorA, 11, 1011)]),
+          answered: answeredWhole,
+        );
+        expect(h.errors, hasLength(1));
+
+        h.merger.clearReportedGapsForChannel(ChannelId('another'));
+        await h.merger.merge(
+          deltaOf([entryOf(authorA, 11, 1011)]),
+          answered: answeredWhole,
+        );
+        expect(h.errors, hasLength(1), reason: 'other channel: still deduped');
+
+        h.merger.clearReportedGapsForChannel(channelId);
+        await h.merger.merge(
+          deltaOf([entryOf(authorA, 11, 1011)]),
+          answered: answeredWhole,
+        );
+        expect(h.errors, hasLength(2), reason: 'cleared: reported again');
+      },
+    );
   });
 
   group('DeltaMerger — HLC', () {

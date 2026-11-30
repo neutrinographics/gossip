@@ -93,6 +93,12 @@ class ReactivePusher {
         });
   }
 
+  /// Drops the buffered writes for [channelId] only — for a channel being
+  /// removed, whose entries are no longer worth pushing. The debounce and
+  /// the other channels' buffers are left running.
+  void clearForChannel(ChannelId channelId) =>
+      _pendingPush.removeWhere((key, _) => key.$1 == channelId);
+
   /// Invalidates any in-flight debounce without touching the buffer or
   /// the scheduled flag — for `GossipEngine.start()`: a restart is news,
   /// never resumed mid-debounce into a stale world, but a write buffered

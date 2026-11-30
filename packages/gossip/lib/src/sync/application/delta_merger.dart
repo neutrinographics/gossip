@@ -506,6 +506,15 @@ class DeltaMerger {
   void clearReportedGapsForPeer(NodeId peer) {
     _reportedGaps.removeWhere((key) => key.$1 == peer);
   }
+
+  /// Clears reported contiguity gaps on [channelId], across every peer.
+  ///
+  /// Called when a channel is removed: a channel recreated under the same id
+  /// deserves a fresh diagnosis window, not one silenced by a gap reported
+  /// against the channel that used to hold the id.
+  void clearReportedGapsForChannel(ChannelId channelId) {
+    _reportedGaps.removeWhere((key) => key.$2 == channelId);
+  }
 }
 
 /// How the merger asks its owner to issue the continuation a page is owed:

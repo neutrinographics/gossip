@@ -1733,4 +1733,28 @@ class GossipEngine {
     _holdings = _holdings.forget(peer);
     _digestBudgeter.forget(peer);
   }
+
+  /// Clears this engine's per-channel bookkeeping for a [channelId] that was
+  /// just removed: pending pulls addressed to it (they can never be answered
+  /// — the stream they were for is gone), its reported-gap and stalled-range
+  /// diagnosis state, and any local write still buffered for the reactive
+  /// pusher.
+  ///
+  /// The removal runs this inside its own span, under the channel and stream
+  /// locks. Run after the span instead, with the channel lock free, it could
+  /// clear the state of a new incarnation created in between rather than the
+  /// removed channel's. Without it, a channel recreated under the same id
+  /// would inherit stale marks — most visibly a pull that outlives the
+  /// removal and suppresses the recreated channel's first pull until its
+  /// deadline passes.
+  ///
+  /// One already-copied debounce batch can still push the removed channel's
+  /// entry once; receivers that do not hold the channel drop it.
+  void clearPendingForChannel(ChannelId channelId) {
+    _recordNews();
+    _pulls = OutstandingPullTracker.clearForChannel(_pulls, channelId);
+    _merger.clearReportedGapsForChannel(channelId);
+    _stalledRanges.clearForChannel(channelId);
+    _pusher.clearForChannel(channelId);
+  }
 }

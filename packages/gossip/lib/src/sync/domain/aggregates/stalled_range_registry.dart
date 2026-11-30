@@ -137,6 +137,12 @@ class StalledRangeRegistry {
   void clearForPeer(NodeId peer) =>
       _ranges.removeWhere((key, authors) => key.$1 == peer);
 
+  /// Drops every record for [channelId], across every peer and stream — a
+  /// removed channel recreated under the same id is a fresh diagnosis
+  /// window, not one suppressed by marks from the channel that held the id.
+  void clearForChannel(ChannelId channelId) =>
+      _ranges.removeWhere((key, authors) => key.$2 == channelId);
+
   /// Drops everything — a restart is a fresh diagnosis window.
   void clearAll() => _ranges.clear();
 }
