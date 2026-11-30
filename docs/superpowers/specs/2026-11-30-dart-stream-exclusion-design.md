@@ -110,22 +110,30 @@ never the reverse. Removal is the one path that holds both. A lock is
 minted on first use and never dropped.
 
 The coordinator builds one `StreamLocks` in `Coordinator.create()` and hands
-the same instance to `ChannelService`, `DeltaMerger` and
-`MaterializationService`. There is no default: a service built without one
-is a construction error, so a test cannot accidentally run on a private
-holder.
+the same instance to `ChannelService`, `MaterializationService` and
+`GossipEngine`, which passes it to the `DeltaMerger` it builds. The engine
+also takes the `ChannelRepository`, as Kotlin's engine and merger do, so the
+merger can re-check a stream's existence inside its span against the
+repository rather than against the engine's channel map, which the
+coordinator refreshes only after removal returns. There is no default on
+any of the four: a service built without the holder is a construction
+error, so a test cannot accidentally run on a private holder. The
+null-repository mode `ChannelService` supports is unchanged, and the locks
+are taken in it too; a lock around a span that writes nothing costs
+nothing and keeps one rule.
 
 ### Who takes which lock
 
 | Path | Today | After |
 | --- | --- | --- |
 | `ChannelService.appendEntry` | `_appendChain` per stream | `withStream` around read-sequence, stamp, append, emit, fold |
-| `ChannelService.createChannel`, `createStream`, `addMember`, `removeMember`, `setRetentionPolicy` | nothing | `withChannel` around load-modify-save |
+| `ChannelService.createChannel`, `createStream`, `addMember`, `removeMember`, `setRetentionPolicy`, `registerMaterializer` | nothing | `withChannel` around load-modify-save; registration keeps Dart's rule that a materializer may be registered before its stream exists (Kotlin refuses a missing channel; the lock alone closes the register-during-removal race) |
+| `ChannelService.resetState`, `removeEntries` (public, also reached from `EventStream`) | nothing | `withStream`; `compactStream` calls private unlocked variants of both inside its own span, since the lock is not re-entrant |
 | `ChannelService.compactStream` | nothing | `withStream` around read, prune, version read, materializer reset, emit |
 | `ChannelService.removeChannel` | nothing | the removal span below |
 | `DeltaMerger.merge` | `_mergeChain` per stream | `withStream` around filter, tail read, append, fold callback, continuation decision |
 | `MaterializationService.foldEntries` / `reset` | `_ops` per materializer | called only from inside a stream span; `_ops` is removed |
-| `MaterializationService.getState` first-use initialisation | `_ops` per materializer | `withStream`, so an initialisation cannot read a stream a removal is clearing |
+| `MaterializationService.getState` first-use initialisation | `_ops` per materializer | `withStream` taken by the materialization service itself, so an initialisation cannot read a stream a removal is clearing; `ChannelService.getState` must not lock around it |
 
 `_appendChain`, `_mergeChain` and `_ops` are deleted. The materializer
 service keeps no chain of its own: ordering per materializer follows from
@@ -213,8 +221,8 @@ park on completers so the test chooses the interleaving:
 - `coordinator` addition: a channel created during `start()`'s load is
   gossiped without a restart (bug 14, red on main).
 - The existing append-race and append-compaction-race tests keep passing
-  on the new holder; `pendingKeyCount` seams that read the deleted chains
-  are removed with them.
+  on the new holder. `KeyedTaskChain` and its tests stay as they are; only
+  the three chain fields are deleted.
 
 Kotlin pins with no Dart twin, recorded in the test file's header: the
 cancellation set (an append cancelled inside the fold, a removal cancelled
@@ -240,6 +248,8 @@ cancel a future.
   Kotlin's.
 - Whether the Dart `withStreams` sorts by `StreamId.value` string order
   (Kotlin does); any total order will do.
+- The engine's constructor gains two required parameters (`StreamLocks`,
+  `ChannelRepository`); the test harness and its construction sites follow.
 
 ## Follow-up outside this item
 
