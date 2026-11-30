@@ -115,9 +115,12 @@ the same instance to `ChannelService`, `MaterializationService` and
 also takes the `ChannelRepository`, as Kotlin's engine and merger do, so the
 merger can re-check a stream's existence inside its span against the
 repository rather than against the engine's channel map, which the
-coordinator refreshes only after removal returns. There is no default on
-any of the four: a service built without the holder is a construction
-error, so a test cannot accidentally run on a private holder. The
+coordinator refreshes only after removal returns. The repository is passed
+rather than a `streamExists` callback because the merger's question is a
+domain port's to answer, a callback would hide the dependency the merger
+really has, and it is the twin's shape; the engine only carries it. There
+is no default on any of the four: a service built without the holder is a
+construction error, so a test cannot accidentally run on a private holder. The
 null-repository mode `ChannelService` supports is unchanged, and the locks
 are taken in it too; a lock around a span that writes nothing costs
 nothing and keeps one rule.
@@ -133,7 +136,7 @@ nothing and keeps one rule.
 | `ChannelService.removeChannel` | nothing | the removal span below |
 | `DeltaMerger.merge` | `_mergeChain` per stream | `withStream` around filter, tail read, append, fold callback, continuation decision |
 | `MaterializationService.foldEntries` / `reset` | `_ops` per materializer | called only from inside a stream span; `_ops` is removed |
-| `MaterializationService.getState` first-use initialisation | `_ops` per materializer | `withStream` taken by the materialization service itself, so an initialisation cannot read a stream a removal is clearing; `ChannelService.getState` must not lock around it |
+| `MaterializationService.getState` first-use initialisation | `_ops` per materializer | `withStream` taken by the materialization service itself, so an initialisation cannot read a stream a removal is clearing; `ChannelService.getState` must not lock around it. `MaterializerState` gains a `disposed` mark set by `dispose()`; inside the span `getState` looks its state up again and answers null when the state is gone or disposed, Kotlin's `withLive` answer |
 
 `_appendChain`, `_mergeChain` and `_ops` are deleted. The materializer
 service keeps no chain of its own: ordering per materializer follows from
@@ -171,13 +174,31 @@ stream still exists through the repository before appending; a stream the
 removal took is logged at trace and the merge returns without merging,
 Kotlin's "a stream removed while the merge waited is not merged into".
 
+### Accepted residuals
+
+Two interleavings remain outside the span, both harmless and both pinned
+on Kotlin, so they are recorded rather than closed:
+
+- Between the removal span ending and the coordinator refreshing the
+  engine's channel map, a round the removal's news woke can still plan a
+  pull for the removed channel. Its answer is rejected by the merger's
+  in-span re-check, and the pull expires on its own. A pin: a pull planned
+  into a removal takes no stalled-range mark and merges nothing.
+- A reactive push whose debounce copied its batches before `forget` ran
+  still sends the removed channel's entry once; the receiver drops it as a
+  channel it does not hold.
+
 ### Channel creation during start
 
 `Coordinator.start()` loads the channel map and hands it to the engine
-before the state becomes running. A `createChannel` that completes between
-the load and the transition is lost until the next restart. After the
-transition the coordinator reloads once more and hands the engine the
-fresh map; the cost is one repository listing per start.
+before the state becomes running, and must keep doing so: the invariant is
+that no window exists in which the state says running while the engine is
+not listening. A `createChannel` that completes between the load and the
+transition is lost until the next restart. After the transition the
+coordinator loads once more and hands the engine the fresh map through
+`setChannels`, re-checking the lifecycle epoch and state after that await
+exactly as `resume()` does, so a `stop()` interleaved with the second load
+wins. The cost is one repository listing per start.
 
 ### What does not change
 
@@ -192,7 +213,7 @@ fresh map; the cost is one repository listing per start.
 
 ## Tests
 
-Kotlin's `ChannelServiceConcurrencyTest` has twenty-seven pins; the ones
+Kotlin's `ChannelServiceConcurrencyTest` has twenty-four pins; the ones
 whose behaviour exists on a single isolate get a Dart twin under
 `test/sync/application/`, driven by a repository fake whose reads and writes
 park on completers so the test chooses the interleaving:
@@ -206,13 +227,22 @@ park on completers so the test chooses the interleaving:
   clear; an inbound merge racing `compactStream` cannot fold onto a state
   compaction has rebuilt; a repeat `createStream` cannot overwrite a stream
   another caller creates meanwhile; two concurrent `createChannel` calls
-  persist the channel once; a channel with many streams is removed and its
-  locks are all released; the engine forgets a removed channel while a
-  recreation of it is still queued.
+  persist the channel once; a `createChannel` that parks between its lookup
+  and its save cannot erase a stream another joiner registers meanwhile; a
+  channel with many streams is removed and its locks are all released; the
+  engine forgets a removed channel while a recreation of it is still
+  queued; `compactAll` reports nothing when a removal takes the channel
+  between the listing and the stream lock; an inbound floor adoption racing
+  `removeChannel` cannot outlive the clear; a continuation decided inside a
+  merge keeps nothing in flight across a removal that follows; a pull
+  planned into a removal takes no mark and merges nothing.
 - `materialization_service_test.dart` additions: a rebuild and an
   incremental fold queued behind it fold each entry exactly once (the
-  double-fold reproduction, written first and red on main); a first-use
-  initialisation waits for a removal in flight and finds nothing.
+  double-fold reproduction, written first and red on main, driven by an
+  explicit `withStream` held around the out-of-order fold since the fold
+  itself takes no lock); a first-use initialisation waits for a removal in
+  flight and answers null; an operation that queued behind a disposal
+  neither folds nor resurrects the state.
 - `delta_merger_test.dart` addition: a stream removed while the merge
   waited is not merged into.
 - `gossip_engine_channel_scope_test.dart` addition: `clearPendingForChannel`

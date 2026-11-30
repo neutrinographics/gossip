@@ -154,13 +154,14 @@ git commit -m "Add StreamLocks, the sync context's one holder for stream and cha
 ### Task 3: `MaterializationService` on the holder
 
 **Files:**
-- Modify: `lib/src/sync/application/materialization/materialization_service.dart` (constructor, `getState`, `foldEntries`, `reset`; delete `_ops`)
+- Modify: `lib/src/sync/application/materialization/materialization_service.dart` (constructor, `getState`; `_ops` stays until Task 7, when the stream span exists on every fold path)
+- Modify: `lib/src/sync/application/materialization/materializer_state.dart` (`bool disposed`, set by `dispose()`)
 - Modify: every `MaterializationService(` construction site (7 files; `grep -rln "MaterializationService(" lib test`)
 - Test: `test/sync/application/materialization/materialization_service_test.dart` (or the existing materialization test file; add there)
 
 **Interfaces:**
 - Consumes: `StreamLocks` (Task 2).
-- Produces: `MaterializationService({required EntryRepository entryRepository, required StreamLocks locks})`. `foldEntries` and `reset` take no lock: the doc comment states they are called only inside a stream span. `getState` first-use initialisation runs inside `locks.withStream`.
+- Produces: `MaterializationService({required EntryRepository entryRepository, required StreamLocks locks})`. `getState` first-use initialisation runs inside `locks.withStream`, re-looks the state up by key inside the span, and returns null when it is gone or `disposed`. `MaterializerState.disposed` is true after `dispose()`. The `StreamLocks` built in the coordinator here is the one instance Tasks 4, 6 and 7 pass on.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -171,6 +172,10 @@ test('a first-use initialisation waits for the stream lock', () async {
   // after a microtask the materializer's initial() has NOT been called;
   // release; await getState; initial() called once.
 });
+test('a first-use initialisation parked behind a disposal answers null', () async {
+  // hold the stream lock; call getState on an uninitialised materializer; while parked,
+  // service.disposeChannel(channel); release; getState returns null and initial() was never called.
+});
 ```
 
 - [ ] **Step 2: Run to verify it fails**
@@ -180,7 +185,7 @@ Expected: FAIL, no `locks` parameter.
 
 - [ ] **Step 3: Implement**
 
-Add the required `locks` parameter; wrap `getState`'s initialisation in `locks.withStream`; replace `_ops.enqueue(...)` in `foldEntries` and `reset` with direct calls (keep the `Future.wait` over all materializers and its reason); delete `_ops` and its doc. Update the 7 construction sites with `locks: StreamLocks()` in tests and the coordinator's shared instance (Task 7 wires it; for now the coordinator builds one `StreamLocks()` local and passes it here).
+Add the required `locks` parameter; add `disposed` to `MaterializerState`; wrap `getState`'s initialisation in `locks.withStream` with the in-span re-lookup and null answer. Leave `_ops`, `foldEntries` and `reset` as they are. Update the 7 construction sites with `locks: StreamLocks()` in tests; in `Coordinator.create` build one `final streamLocks = StreamLocks();` before the services and pass it here (Tasks 4 and 6 pass the same local).
 
 - [ ] **Step 4: Run the materialization tests and the full suite**
 
@@ -191,7 +196,7 @@ Expected: PASS.
 
 ```bash
 git add -A lib test
-git commit -m "Materialization folds inside the stream span; first-use initialisation takes the stream lock"
+git commit -m "Materialization's first-use initialisation takes the stream lock and answers null after a disposal"
 ```
 
 ---
@@ -216,6 +221,7 @@ test('an append and a compaction to the same stream do not interleave', ...);   
 test('two concurrent createChannel calls persist the channel once', ...);              // repository save count == 1, one ChannelCreated
 test('a repeat createStream cannot overwrite a stream another caller creates meanwhile', ...);
 test('resetState waits for an append in flight on the stream', ...);                   // public resetState parked behind an append parked in append()
+test('a createChannel that parks between its lookup and its save cannot erase a stream another joiner registers meanwhile', ...); // channel repo fake parks findById; second caller creates channel+stream; first resumes; stream survives
 ```
 
 - [ ] **Step 2: Run to verify they fail**
@@ -316,7 +322,7 @@ Expected: FAIL, no `locks` parameter.
 
 - [ ] **Step 3: Implement**
 
-`merge` = `_locks.withStream(channelId, streamId, () => _mergeInner(...))`. First statement of `_mergeInner`: `final channel = await _channelRepository.findById(response.channelId); if (channel == null || !channel.hasStream(response.streamId)) { _log(LogLevel.trace, 'a page for <ch>/<st> from <peer> arrived after the stream was removed; nothing merged'); return (continuation: null, mergedNewEntries: false); }`. Delete `_mergeChain` and its doc; move the serialisation reason onto the `withStream` call. Thread the two parameters through the engine and the harness.
+Every existing merger test and the engine harness must seed an `InMemoryChannelRepository` with each channel and stream they hand to `setChannels` (or build in `deltaOf`), otherwise the in-span re-check rejects every merge and the suite goes red; do this first, in the harness's channel setup helper so the 33 sites inherit it. `merge` = `_locks.withStream(channelId, streamId, () => _mergeInner(...))`. First statement of `_mergeInner`: `final channel = await _channelRepository.findById(response.channelId); if (channel == null || !channel.hasStream(response.streamId)) { _log(LogLevel.trace, 'a page for <ch>/<st> from <peer> arrived after the stream was removed; nothing merged'); return (continuation: null, mergedNewEntries: false); }`. Delete `_mergeChain` and its doc; move the serialisation reason onto the `withStream` call. Thread the two parameters through the engine and the harness.
 
 - [ ] **Step 4: Run the merger and engine tests, then the full suite**
 
@@ -347,10 +353,16 @@ git commit -m "Inbound merges run inside the stream span and re-check the stream
 ```dart
 test('a rebuild and an incremental fold queued behind it fold each entry exactly once', () async {
   // ChannelService + MaterializationService on one StreamLocks; a counting materializer;
-  // append E1 through appendEntry while a merge-style foldMergedEntries(containsOutOfOrderEntries: true)
-  // is parked on the stream lock ahead of it; after both complete, the fold count for E1 is 1.
-  // (On main this folds E1 twice: once in the rebuild's getAll, once incrementally.)
+  // the test holds locks.withStream(channel, stream) itself and, inside it, after appendEntry(E1)
+  // has stored E1 but before its fold ran, calls foldMergedEntries(containsOutOfOrderEntries: true)
+  // (the merge's span, simulated: foldEntries takes no lock of its own); after both complete,
+  // the fold count for E1 is 1. (On main the rebuild's getAll folds E1, then the incremental fold again.)
 });
+test('an operation that queued behind a disposal neither folds nor resurrects the state', ...); // foldEntries parked behind removeChannel; after release no state for the channel exists
+test('compactAll reports nothing when a removal takes the channel between the listing and the stream lock', ...);
+test('an inbound floor adoption racing removeChannel cannot outlive the clear', ...);           // merge with a floor parked in adoptVersionFloor; removal; release; floor gone
+test('a continuation decided inside a merge keeps nothing in flight across a removal that follows', ...); // hasMore page merged, then removeChannel; outstandingPullCount == 0
+test('a pull planned into a removal takes no mark and merges nothing', ...);                    // engine plans a pull for the channel during the span; the answer is dropped by the re-check; no stalled-range mark
 test('an inbound merge racing removeChannel cannot land an entry after the clear', ...);  // merge parked in appendAll on the parking repo; removeChannel issued; release; getAll empty OR the merge found the stream gone
 test('a channel with many streams is removed and its stream locks are all released', ...); // 500 streams; afterwards withStream on each completes without waiting
 test('the engine forgets a removed channel while a recreation of it is still queued', ...); // forget called before createChannel(same id) runs; recorded order
@@ -362,7 +374,7 @@ test('removing a channel with no streams clears the engine', ...);              
 Run: `dart test test/sync/application/channel_service_stream_exclusion_test.dart test/sync/application/materialization/`
 Expected: FAIL (double fold observed; no `forget` parameter).
 
-- [ ] **Step 3: Implement `removeChannel` as the design's span** (channel lock, `findById`, `withStreams(channel.streamIds)`: `disposeChannel`, `clearChannel`, `delete`, `forget`, emit `ChannelRemoved`); wire the coordinator; make the shared `StreamLocks` the one instance across the three services.
+- [ ] **Step 3: Implement `removeChannel` as the design's span** (channel lock, `findById`, `withStreams(channel.streamIds)`: `disposeChannel`, `clearChannel`, `delete`, `forget`, emit `ChannelRemoved`); wire the coordinator. Now that every fold path (append in Task 4, merge in Task 6) runs inside a stream span, delete `MaterializationService._ops`: `foldEntries` and `reset` call `_foldForState`/`_fullRebuild` directly (keep the `Future.wait` over all materializers and its reason) and their doc states they are called only inside a stream span.
 
 - [ ] **Step 4: Run the new tests, then the full suite**
 
@@ -381,7 +393,7 @@ git commit -m "Channel removal is one span under the channel and stream locks; t
 ### Task 8: A channel created during `start()` is handed to the engine
 
 **Files:**
-- Modify: `lib/src/coordinator/coordinator.dart` (`start()`: after `_transitionTo(SyncState.running)`, reload once and pass the fresh map to `startListening`)
+- Modify: `lib/src/coordinator/coordinator.dart` (`start()`: keep the pre-transition load and `startListening`; after the engines are started, load once more and hand the fresh map to `setChannels`, re-checking `_lifecycleEpoch` and `_state` after that await as `resume()` does, so an interleaved `stop()` wins)
 - Test: `test/coordinator/coordinator_lifecycle_test.dart` (or the nearest coordinator start test; add)
 
 - [ ] **Step 1: Write the failing test**
@@ -399,7 +411,7 @@ test('a channel created during start\'s channel load is gossiped without a resta
 Run: `dart test test/coordinator/ --name "created during start"`
 Expected: FAIL, channel absent.
 
-- [ ] **Step 3: Implement**: reload after the transition; one-line comment on why (the window between the load and the transition).
+- [ ] **Step 3: Implement**: second load after `start()`'s engines are up, guarded by the epoch and state re-check, then `setChannels`; one-line comment on why (the window between the first load and the transition). The no-window invariant stated above the first load stays true.
 
 - [ ] **Step 4: Run coordinator tests**
 
