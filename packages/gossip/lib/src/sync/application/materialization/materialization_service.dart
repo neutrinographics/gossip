@@ -61,7 +61,8 @@ class MaterializationService {
     final matState = _states[key];
     if (matState == null) return null;
     final registered = matState as MaterializerState<T>;
-    // A state whose disposal is under way has not left the registry yet.
+    // Discarding drops a state from the registry at once; the mark is the
+    // backstop should a disposed state ever be reachable here again.
     if (registered.disposed) return null;
     if (registered.isInitialized) return registered.cachedState;
 
@@ -146,7 +147,7 @@ class MaterializationService {
     final keys = _states.keys.where((key) => key.$1 == channelId).toList();
     return Future.wait([
       for (final key in keys) _states.remove(key)!.dispose(),
-    ]);
+    ]).then<void>((_) {});
   }
 
   /// Disposes all materializer state.

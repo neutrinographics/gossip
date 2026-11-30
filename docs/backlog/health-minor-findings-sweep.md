@@ -83,6 +83,29 @@ unlucky inputs):
   reload. Pre-existing; found in the stream-exclusion branch's final review
   (2026-11-30). Serialize the reloads, or drop a listing older than the one
   already applied.
+- Digest handling can write an authorship floor into a removed channel's
+  cleared store. `GossipEngine._evaluateStreamDigest` gates on the engine's
+  channel map, then reads the version vector and may call
+  `adoptVersionFloor` with no stream lock; a digest handled between a
+  removal's `clearChannel` and the coordinator's `setChannels` refresh reads
+  an empty vector and re-creates `{local: N}`, which outlives the removal.
+  Narrow (the floor names only our own authorship; a recreated channel that
+  peers still hold adopts the same floor anyway) and pre-existing; found in
+  the stream-exclusion branch's final review (2026-11-30). Kotlin closes it:
+  `PullPlanner.decidePull` runs each stream's step under the stream lock and
+  re-checks the stream through the channel repository first. Dart flow-back:
+  the same span and re-check around the per-stream decision, then twin the
+  three planner pins listed as untwinned in
+  `channel_service_stream_exclusion_test.dart`.
+- `Coordinator.dispose()` awaits each materializer state stream's close in
+  turn, and a broadcast close completes only once every subscriber has taken
+  done, so dispose never completes while a state subscriber is paused. No
+  lock is held, so nothing else wedges; pre-existing, found in the
+  stream-exclusion branch's final review (2026-11-30). Report close failures
+  without awaiting them, as removal now does.
+- ADR-001 still says the library uses no locks or synchronization
+  primitives; since 2026-11-30 the sync context has `StreamLocks`, async
+  mutual exclusion within the one isolate. Add a dated amendment.
 
 **Hygiene** (the rest of the MIN-series and actionable observations):
 dead types and phantom events (MIN-4/5/6/7, OBS-9's vestigial API),
