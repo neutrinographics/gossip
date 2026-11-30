@@ -83,6 +83,9 @@ class StreamLocks {
   /// lock taken is released in the `finally`, in reverse, whether [body] ran
   /// or threw, and only the locks actually acquired are released.
   ///
+  /// Repeated ids are taken once: the lock is not re-entrant, so a second
+  /// acquire of one already held would wait on itself forever.
+  ///
   /// Sorted here rather than at the call site, so all callers queue for a
   /// shared pair of streams in the same order and none can hold one while
   /// waiting for another it has already passed.
@@ -92,7 +95,7 @@ class StreamLocks {
     Future<T> Function() body,
   ) async {
     final locks =
-        (streamIds.toList()..sort((a, b) => a.value.compareTo(b.value)))
+        (streamIds.toSet().toList()..sort((a, b) => a.value.compareTo(b.value)))
             .map((id) => _streamLock(channelId, id))
             .toList();
     var held = 0;

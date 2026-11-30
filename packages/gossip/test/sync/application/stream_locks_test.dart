@@ -107,6 +107,24 @@ void main() {
       await holder;
     });
 
+    test('withStreams with a repeated id takes that lock once', () async {
+      final locks = StreamLocks();
+      final a = StreamId('a');
+      final b = StreamId('b');
+      var runs = 0;
+
+      await locks
+          .withStreams(channel, [a, b, a], () async => runs++)
+          .timeout(const Duration(seconds: 1));
+
+      expect(runs, 1);
+      for (final id in [a, b]) {
+        await locks
+            .withStream(channel, id, () async {})
+            .timeout(const Duration(seconds: 1));
+      }
+    });
+
     test('withStreams with no streams runs the body holding nothing', () async {
       final locks = StreamLocks();
       expect(await locks.withStreams(channel, const [], () async => 1), 1);
