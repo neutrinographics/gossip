@@ -64,6 +64,16 @@ unlucky inputs):
   linger until peer removal or `stop()`, an unbounded-in-principle map in
   long-lived processes with ephemeral channels. Fix both with one
   clear-for-channel seam.
+  **Done (2026-11-30, Dart stream-exclusion branch):** `GossipEngine.clearPendingForChannel`
+  is that seam and `ChannelService.removeChannel` runs it inside the
+  removal's own span; it clears the pulls, reported gaps, stalled ranges
+  and buffered reactive pushes of the channel.
+- `MaterializationService.foldEntries` and `reset` join their materializers
+  with `Future.wait`, which surfaces only the first failure and drops the
+  others — against the no-silent-errors rule (every failure must be logged
+  or reach `ErrorCallback`). Kotlin keeps them all. Pre-existing; found in
+  the stream-exclusion branch's review (2026-11-30). Report each failure,
+  not just the first.
 
 **Hygiene** (the rest of the MIN-series and actionable observations):
 dead types and phantom events (MIN-4/5/6/7, OBS-9's vestigial API),

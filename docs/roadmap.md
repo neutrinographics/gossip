@@ -9,6 +9,12 @@ never in a backlog file.
 
 ## Current focus — deployed-fleet performance and stability (order set 2026-09-02, re-ordered 2026-09-15)
 
+**Baseline assessment, step 1 — DONE (2026-11-30):** the Dart core now has one
+`StreamLocks` holder shared by local writes, compaction, folds, inbound merges
+and channel removal, with removal as one span ([design](superpowers/specs/2026-11-30-dart-stream-exclusion-design.md);
+[assessment](https://claude.ai/artifact/CQPVfPJJotayqdSMNCAeVU)). Step 2
+(materializer cost on merge) builds on it.
+
 The campaign's aim right now is making the *deployed* server and phone fleet
 faster and more stable, and the historical enemy is unnecessary wire
 traffic. Stability work went before performance work because the server
