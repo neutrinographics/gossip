@@ -62,9 +62,12 @@ same rule as a merged one.
   merge. Refusing one stalls its author's whole stream behind it.
 - Compaction still ends in a full rebuild: it removes entries, so no state
   folded from them is a state of the stream any more.
-- A `fold` that throws is handled as today: the failure is reported, the
-  view stays as it was, and the entry is not retried. Retrying it would
-  freeze a view on one entry its materializer cannot read.
+- A `fold` that throws is handled as today: the failure is reported and
+  the view stays as it was. As today, that drops the whole run it happened
+  in: on a fold on top, the batch; on a resume or a rebuild, the late entry
+  that started it, even when the entry that threw was a different one.
+  Owing and retrying it instead would freeze a view on one entry its
+  materializer cannot read.
 
 ## Anti-goals
 
@@ -133,7 +136,8 @@ flagged for review:
   start. A view that loaded its state from storage is not rooted until its
   first rebuild.
 - **Owed.** What a view has been asked to fold and has not committed:
-  nothing, a position, or the start.
+  nothing, a position, or the start. `FoldOwed`, a domain value beside
+  `FoldCursor`.
 - **Resume point.** Where a fold starts from: the tail, a checkpoint, or
   the start.
 
@@ -151,6 +155,18 @@ FoldResume.plan(cursor, checkpoints, landing) -> ResumePoint
 
 `checkpoints` are the checkpoint positions, oldest first. `ResumePoint` is a
 small sealed value in `sync/domain/value_objects` (`values` on Kotlin).
+
+The same service answers the one other question that is a rule over
+positions, asked when a view starts from storage:
+
+```
+FoldResume.trustsStored(cursor, owed) -> bool
+  owed is the start                                  -> false
+  owed is a position the stored cursor does not precede -> false
+  else                                               -> true
+```
+
+False means rebuild; true means fold what lies above the stored cursor.
 
 `precedes` is a new method on `FoldCursor`: `a.precedes(b)` is true when `b`
 sorts strictly after `a` and that is certain. The existing
@@ -235,7 +251,7 @@ landing = owed
 not initialized:
   owed is the start                                -> rebuild
   (state, cursor) = initial(isReset: false)
-  cursor unreadable, or a cursor that does not precede landing -> rebuild
+  cursor unreadable, or not FoldResume.trustsStored(cursor, owed) -> rebuild
   else fold the store's entries after cursor onto state
 
 initialized, by FoldResume.plan(cursor, checkpoint positions, landing):
@@ -281,6 +297,12 @@ storage and, if what it owes lies at or below the persisted cursor, rebuilds
 instead of resuming past it. That is the in-memory half of the rebuild
 marker. The one exception is a `fold` that throws: the view is put back as
 it was, `owed` included, as the non-goal says.
+
+On Kotlin a caller can be cancelled between one view of a stream and the
+next (Dart starts them all before it awaits any). A fold that is cancelled
+therefore marks every view of the stream that has not folded the batch as
+uninitialized and owing it before the cancellation is passed on, and a
+removal and the step that drops checkpoints run as one uncancellable span.
 
 `reset` owes the start before it begins, so a reset that fails is rebuilt
 by whatever touches the view next and never falls back to the state saved
@@ -371,9 +393,12 @@ call a materializer already receives, arriving on a different occasion:
    hour.
 3. A view not yet initialized when a late merge arrives resumes from its
    persisted cursor if the entry lies above it; today it rebuilds.
-4. After a fold that did not commit, the next fold rebuilds when what is
-   owed lies at or below the persisted cursor; today it resumes from that
-   cursor and skips the entry.
+4. After a fold or a reset that did not commit, the next fold or read
+   rebuilds when what is owed lies at or below the persisted cursor (always,
+   after a reset); today it resumes from that cursor and skips the entry.
+   And when it was the store read or `initial` that failed, the view is
+   uninitialized afterwards, so the next read calls `initial` again instead
+   of answering the state it had.
 5. An initialisation commits the position of the last entry it folded, not
    the store's last entry.
 6. Dart folds a merged batch in fold order instead of the order it was
@@ -518,18 +543,21 @@ green, with the two services pure and under `domain/services`.
 11. Everything else that stops a fold before its commit is owed and made up
     by the next fold or read.
 
-These went through an independent review on 2026-12-01; 9 and 11, the
-removal step, the committed-cursor rule and the full list of what a node
-with checkpoints off can observe came out of it.
+These went through two passes of an independent review on 2026-12-01; 9
+and 11, the removal step, the committed-cursor rule, the Kotlin cancellation
+rule and the full list of what a node with checkpoints off can observe came
+out of it. Not new and not changed: registering a materializer again under
+the same type replaces its view, what it owed included.
 
 ## Follow-up outside this item
 
 - **Bug 3**, the Kotlin receive collector. The sound fix keeps an append and
   its fold together and moves the whole delta merge off the shared collector
-  onto a lane per peer. That is a change to the engine's receive path with
-  its own decisions (lane bounds, a paused engine's queued pages, peer
-  cleanup, where the primitive sits under the lock-placement gate), so it
-  gets its own design, in its own thread (the owner's choice, 2026-12-01).
+  onto a lane per stream (the owner's choice there). That is a change to
+  the engine's receive path with its own decisions, so it has its own
+  design: `docs/superpowers/specs/2026-12-01-kt-stream-lanes-design.md` in
+  gossip-kt. It keeps append, fold and save inside the stream's span and
+  does not call `foldMergedEntries`, so either design can land first.
 - The declarations that would let a view skip the work
   ([backlog](../../backlog/engine-materializer-declared-fold-properties.md)).
 - The rebuild marker across a restart

@@ -91,10 +91,12 @@ test('isComplete is false only for a legacy cursor', () {
 
 ---
 
-### Task 2: `ResumePoint` and `FoldResume`
+### Task 2: `ResumePoint`, `FoldOwed` and `FoldResume`
 
 **Files:**
 - Create: `lib/src/sync/domain/value_objects/resume_point.dart`
+- Create: `lib/src/sync/domain/value_objects/fold_owed.dart`
+- Test: `test/sync/domain/value_objects/fold_owed_test.dart`
 - Create: `lib/src/sync/domain/services/fold_resume.dart`
 - Test: `test/sync/domain/services/fold_resume_test.dart`
 
@@ -103,8 +105,10 @@ test('isComplete is false only for a legacy cursor', () {
 - Produces:
   - `sealed class ResumePoint` with `final class ResumeAtTail`, `final class ResumeAtCheckpoint { final int index; }`, `final class ResumeAtStart`, all `const`, value equality.
   - `abstract final class FoldResume { static ResumePoint plan({required FoldCursor? cursor, required List<FoldCursor> checkpoints, required FoldCursor landing}); }`. `checkpoints` are positions, oldest first; `index` indexes that list.
+  - `sealed class FoldOwed` with `OwesNothing`, `OwesFrom(FoldCursor position)`, `OwesStart` (all `const`, value equality) and `FoldOwed including(FoldCursor landing)`: `OwesStart` stays; `OwesNothing` becomes `OwesFrom(landing)`; `OwesFrom(p)` becomes `OwesFrom` of whichever of `p` and `landing` the other does not `precedes` (the lower; on an uncertain tie, either).
+  - `static bool FoldResume.trustsStored({required FoldCursor? cursor, required FoldOwed owed})`: false when `owed` is `OwesStart`, or is `OwesFrom(p)` and `cursor` is not null and does not `precedes(p)`; true otherwise.
 
-- [ ] **Step 1: Write the failing tests:**
+- [ ] **Step 1: Write the failing tests** (below, plus: `including` on each of the three cases, with a lower and a higher landing; `trustsStored` false for `OwesStart`, false for a cursor at or above the owed position, true for a cursor below it, true for a null cursor with `OwesFrom`, true for `OwesNothing`):
 
 ```dart
 FoldCursor at(int ms, [String author = 'a', int seq = 1]) =>
@@ -245,17 +249,15 @@ This task removes the flag from the fold and makes the rule decide, with capacit
 - Modify: `lib/src/sync/application/materialization/materializer_state.dart`
 - Modify: `lib/src/sync/application/channel_service.dart` (`foldMergedEntries`, around line 633)
 - Modify: `lib/src/coordinator/coordinator.dart` (`_handleEntriesMerged`, around line 488)
-- Create: `lib/src/sync/application/materialization/fold_owed.dart`
 - Modify (docs): `lib/src/sync/domain/events/sync_events.dart` (doc of `containsOutOfOrderEntries`), `lib/src/sync/application/delta_merger.dart` (the comment above the flag, lines 251-258), `lib/src/shared/domain/errors/sync_error.dart:194` (doc of `EntriesMergedCallback`)
 - Test: create `test/sync/application/materialization/materialization_resume_test.dart`
 - Test: modify `materialization_service_test.dart:243-262`, `materialization_commit_test.dart:203-283` and `:344-430`, `materialization_stream_exclusion_test.dart:86-90`, `test/sync/application/channel_service_stream_exclusion_test.dart:549-554`
 
 **Interfaces:**
-- Consumes: `FoldResume.plan`, `ResumePoint` (Task 2), `FoldCursor.precedes` (Task 1).
+- Consumes: `FoldResume.plan`, `FoldResume.trustsStored`, `ResumePoint`, `FoldOwed` (Task 2), `FoldCursor.precedes` (Task 1).
 - Produces:
   - `Future<void> MaterializationService.foldEntries(ChannelId, StreamId, List<LogEntry> entries)` (the named parameter is gone).
   - `Future<void> ChannelService.foldMergedEntries(ChannelId, StreamId, List<LogEntry> entries)` (the named parameter is gone).
-  - `sealed class FoldOwed` with `OwesNothing`, `OwesFrom(FoldCursor position)`, `OwesStart` (all `const`, value equality) and `FoldOwed including(FoldCursor landing)`: `OwesStart` stays; `OwesNothing` becomes `OwesFrom(landing)`; `OwesFrom(p)` becomes `OwesFrom` of whichever of `p` and `landing` the other does not `precedes` (the lower; on an uncertain tie, either).
   - `MaterializerState.owed` (`FoldOwed`, initially `const OwesNothing()`).
   - A private `_FoldRun<T>` (state, cursor) that every path hands to `_commit`; Task 5 adds its ordinal, checkpoints and rooted fields.
 
@@ -389,7 +391,8 @@ test('a read after a failed late fold does not resume past what is owed', () asy
 });
 
 test('a store read that throws during a rebuild leaves the late entry owed', () async {
-  // `repo` here is a wrapper over InMemoryEntryRepository whose getAll throws once when armed.
+  // `repo` here is a subclass of InMemoryEntryRepository (the fixtures type it so) whose getAll
+  // throws a StateError once when armed.
   await land(repo, service, [entry('a', 1, 2000)]);
   await repo.appendAll(channelId, streamId, [entry('b', 1, 1000)]);
   repo.failNextGetAll = true;
@@ -438,8 +441,6 @@ Add one test where the merger's flag reaches the fold, in `channel_service_strea
 
 - [ ] **Step 3: Implement.**
 
-`FoldOwed` as in Interfaces, with a class doc: what a view has been asked to fold and has not committed.
-
 `MaterializerState`: add `FoldOwed owed = const OwesNothing();`.
 
 `MaterializationService.foldEntries`: drop the parameter; return at once on an empty list; sort a copy (`[...entries]..sort()`); start `_foldForState(matState, channelId, streamId, landed)` for every state before awaiting any, as today.
@@ -471,9 +472,9 @@ _run(matState, owed, () =>
 
 (An initialized view owes nothing before the call, so `owed` is `OwesFrom` there.)
 
-`_start(…, owed)`: `OwesStart` goes to `_fullRebuild`; otherwise `_initialize(…, landing: owed's position or null)`.
+`_start(…, owed)`: `OwesStart` goes to `_fullRebuild` without calling `initial(isReset: false)`; otherwise `_initialize(…, owed)`.
 
-`_initialize` gains `{FoldCursor? landing}`. After parsing the cursor: a readable cursor that does not `precedes(landing)` (landing non-null) goes to `_fullRebuild`. Otherwise fold the store's entries after the cursor (all of them when it is null) and commit **the position of the last entry folded, or the loaded cursor when none was** (this replaces `allEntries.last`: spec, "The cursor a run commits").
+`_initialize` gains the `owed` argument. After parsing the cursor: `FoldResume.trustsStored(cursor: cursor, owed: owed)` false goes to `_fullRebuild`. Otherwise fold the store's entries after the cursor (all of them when it is null) and commit **the position of the last entry folded, or the loaded cursor when none was** (this replaces `allEntries.last`: spec, "The cursor a run commits").
 
 `getState`'s first use: `_run(current, current.owed, () => _start(current, …, current.owed))`.
 
@@ -619,7 +620,7 @@ test('an order-sensitive view is right when the request lands after its approval
 
 Every one of them also ends with the `wholeFold` comparison.
 
-Also one test through `ChannelService` (in `test/sync/application/channel_service_test.dart` or the nearest file with a real `MaterializationService` behind it): `compact(resetState: false)`-style removal via `removeEntries`, then a late entry, and the view equals a fold of the surviving entries.
+Also one test through `ChannelService` (in `test/sync/application/channel_service_test.dart` or the nearest file with a real `MaterializationService` behind it), arranged so that only the wiring can pass it: a service with `checkpointCapacity: 16`; `resetState` once to root the view; eight entries appended; one removed through `ChannelService.removeEntries`; then a late entry stamped above the fourth survivor, so a checkpoint lies below it. Assert exactly one more `initial(isReset: true)` and that the view equals a fold of the surviving entries. Without the `entriesRemoved` call in `ChannelService` the late entry resumes from a stale checkpoint and both assertions fail.
 
 - [ ] **Step 2: Run** the file. Expected: the `with checkpoints` group FAILS (constructor parameter not defined, then `resets` above zero).
 
@@ -735,7 +736,7 @@ dart test
 
 Expected: no formatting changes, no analysis issues, every test passing.
 
-- [ ] **Step 5: Commit** `Docs: the fold resumes where a late entry lands`, push the branch, and open the pull request against `main`. The body starts with the two attribution lines the project requires, then: what changed, the eight calls from the spec's "Calls made in this design", the verification output, and a note that the Kotlin twin follows on gossip-kt.
+- [ ] **Step 5: Commit** `Docs: the fold resumes where a late entry lands`, push the branch, and open the pull request against `main`. The body starts with the two attribution lines the project requires, then: what changed, the calls from the spec's "Calls made in this design", the verification output, and a note that the Kotlin twin follows on gossip-kt.
 
 ---
 
