@@ -20,7 +20,8 @@
 - `FoldResume` and `CheckpointSpacing` are pure: `abstract final class` with static methods, no state, no clock, no repository, in the style of `DigestScoping`.
 - No change to `StateMaterializer`'s members and none to `EntryRepository`.
 - No lock, chain or timer is added. `foldEntries` is still called only from inside a stream span.
-- With `checkpointCapacity` zero, the only calls a materializer can observe that differ from main are: no `initial(isReset: true)` for an entry that ties the cursor's timestamp but sorts after it, and a rebuild (instead of a fold on top) for a local append that sorts below the cursor.
+- With `checkpointCapacity` zero, what a materializer can observe that differs from main is exactly the spec's list "What a node with checkpoints off can observe" (items 1 to 6 apply to Dart). A difference outside that list is a defect: stop and report it.
+- A `fold` that throws is left as on main: the error reaches the caller, the view is exactly as it was before the call (what it owes included), and the entry is not retried.
 - Every path ends in the state a fold of the whole stream from its first entry gives. Tests assert that by comparison, not by a hand-computed number alone.
 - Comments say why, never how. No model identifiers in commit messages. Commit after every task.
 
@@ -30,7 +31,8 @@
 - **An empty batch**: `foldEntries` with `[]` does nothing, not even a first initialisation; no caller passes one, and a decision needs a lowest entry. Pinned in Task 4.
 - **A batch whose entries straddle the cursor** (one above, one below): the landing is the lowest, so the whole batch is late and nothing is folded twice. Pinned in Task 4.
 - **Capacity smaller than the checkpoints a long run captures**: only the newest `capacity` survive, and a late entry deeper than the oldest of them rebuilds rather than resuming from a state that does not precede it. Pinned in Task 5.
-- **A persisted legacy cursor** (timestamp only) as the base of a view with checkpoints on: it is never kept as a checkpoint, and a landing tying its timestamp rebuilds. Pinned in Task 5.
+- **A store read that throws in the middle of a resume or a rebuild** (a database error on a consumer's adapter): the late entry stays owed and the next in-order fold makes it up. Pinned in Task 4.
+- **A persisted legacy cursor** (timestamp only) with nothing above it, then an entry tying it: the cursor is not upgraded by the initialisation, so the tie rebuilds. Pinned in Task 4.
 
 ---
 
@@ -159,7 +161,7 @@ test('a legacy cursor tied by the landing does not resume at the tail', () {
 - Test: `test/sync/domain/services/checkpoint_spacing_test.dart`
 
 **Interfaces:**
-- Produces: `abstract final class CheckpointSpacing { static bool keeps(int ordinal, int tail); static List<int> retain(Iterable<int> ordinals, {required int tail, required int capacity}); }`. `keeps` requires `0 <= ordinal < tail` (assert). `retain` answers ascending, drops any ordinal `>= tail`, applies `keeps`, then keeps the highest `capacity`.
+- Produces: `abstract final class CheckpointSpacing { static bool keeps(int ordinal, int tail); static List<int> retain(Iterable<int> ordinals, {required int tail, required int capacity}); }`. `keeps` requires `0 <= ordinal < tail` (assert). `retain` answers ascending, drops any ordinal `>= tail`, applies `keeps`, then keeps the highest `capacity`; a `capacity` of zero or below keeps nothing (the config's check is an assert, stripped in release).
 
 - [ ] **Step 1: Write the failing tests:**
 
@@ -202,15 +204,16 @@ test('retain applies the rule, then keeps the newest capacity', () {
   expect(CheckpointSpacing.retain(all, tail: 16, capacity: 16), [0, 8, 12, 14, 15]);
   expect(CheckpointSpacing.retain(all, tail: 16, capacity: 3), [12, 14, 15]);
 });
-test('capacity zero keeps nothing', () {
+test('capacity zero, or below, keeps nothing', () {
   expect(CheckpointSpacing.retain([0, 8, 12], tail: 16, capacity: 0), isEmpty);
+  expect(CheckpointSpacing.retain([0, 8, 12], tail: 16, capacity: -1), isEmpty);
 });
 test('an ordinal at or past the tail is not a checkpoint', () {
   expect(CheckpointSpacing.retain([15, 16, 17], tail: 16, capacity: 8), [15]);
 });
 ```
 
-(The third test excludes ordinal 0 on purpose: a rebuilt view has no checkpoint at its empty start.)
+(The third test excludes ordinal 0 on purpose: the empty state a rebuild starts from has no position, so it is never a checkpoint.)
 
 - [ ] **Step 2: Run** `dart test test/sync/domain/services/checkpoint_spacing_test.dart`. Expected: FAIL, type not defined.
 
@@ -225,7 +228,7 @@ static bool keeps(int ordinal, int tail) {
 }
 ```
 
-The class doc states the two properties the tests pin and that ordinals count from a view's base, so the rule holds for any origin.
+The class doc states the two properties the tests pin and that ordinals count from the start of the stream.
 
 - [ ] **Step 4: Run** the test file. Expected: PASS (the two exhaustive tests take a second or two).
 
@@ -242,7 +245,8 @@ This task removes the flag from the fold and makes the rule decide, with capacit
 - Modify: `lib/src/sync/application/materialization/materializer_state.dart`
 - Modify: `lib/src/sync/application/channel_service.dart` (`foldMergedEntries`, around line 633)
 - Modify: `lib/src/coordinator/coordinator.dart` (`_handleEntriesMerged`, around line 488)
-- Modify: `lib/src/sync/domain/events/sync_events.dart` (doc of `containsOutOfOrderEntries`), `lib/src/sync/application/delta_merger.dart` (the comment above the flag, lines 251-258)
+- Create: `lib/src/sync/application/materialization/fold_owed.dart`
+- Modify (docs): `lib/src/sync/domain/events/sync_events.dart` (doc of `containsOutOfOrderEntries`), `lib/src/sync/application/delta_merger.dart` (the comment above the flag, lines 251-258), `lib/src/shared/domain/errors/sync_error.dart:194` (doc of `EntriesMergedCallback`)
 - Test: create `test/sync/application/materialization/materialization_resume_test.dart`
 - Test: modify `materialization_service_test.dart:243-262`, `materialization_commit_test.dart:203-283` and `:344-430`, `materialization_stream_exclusion_test.dart:86-90`, `test/sync/application/channel_service_stream_exclusion_test.dart:549-554`
 
@@ -251,8 +255,9 @@ This task removes the flag from the fold and makes the rule decide, with capacit
 - Produces:
   - `Future<void> MaterializationService.foldEntries(ChannelId, StreamId, List<LogEntry> entries)` (the named parameter is gone).
   - `Future<void> ChannelService.foldMergedEntries(ChannelId, StreamId, List<LogEntry> entries)` (the named parameter is gone).
-  - `MaterializerState.owedFrom` (`FoldCursor?`).
-  - A private `_FoldRun<T>` (state, cursor, ordinal, checkpoints) that every path hands to `_commit`; Task 5 fills its last two fields.
+  - `sealed class FoldOwed` with `OwesNothing`, `OwesFrom(FoldCursor position)`, `OwesStart` (all `const`, value equality) and `FoldOwed including(FoldCursor landing)`: `OwesStart` stays; `OwesNothing` becomes `OwesFrom(landing)`; `OwesFrom(p)` becomes `OwesFrom` of whichever of `p` and `landing` the other does not `precedes` (the lower; on an uncertain tie, either).
+  - `MaterializerState.owed` (`FoldOwed`, initially `const OwesNothing()`).
+  - A private `_FoldRun<T>` (state, cursor) that every path hands to `_commit`; Task 5 adds its ordinal, checkpoints and rooted fields.
 
 - [ ] **Step 1: Write the failing tests** in `materialization_resume_test.dart`. Shared fixtures:
 
@@ -333,10 +338,12 @@ test('a batch straddling the cursor is late as a whole', () async {
 });
 
 test('a batch handed in out of fold order is folded in fold order', () async {
-  final later = entry('a', 2, 2000), earlier = entry('a', 1, 1000);
+  await land(repo, service, [entry('a', 1, 1000)]);   // initialized, cursor at a1
+  final later = entry('a', 3, 3000), earlier = entry('a', 2, 2000);
   await repo.appendAll(channelId, streamId, [earlier, later]);
   await service.foldEntries(channelId, streamId, [later, earlier]);
   expect(mat.resets, 0);
+  expect(FoldCursor.tryParse(mat.persisted.$2!)!.timestamp, Hlc(3000, 0));
 });
 
 test('a view with no cursor folds its first batch on top', () async {
@@ -381,6 +388,39 @@ test('a read after a failed late fold does not resume past what is owed', () asy
   mat.failSave = false;
 });
 
+test('a store read that throws during a rebuild leaves the late entry owed', () async {
+  // `repo` here is a wrapper over InMemoryEntryRepository whose getAll throws once when armed.
+  await land(repo, service, [entry('a', 1, 2000)]);
+  await repo.appendAll(channelId, streamId, [entry('b', 1, 1000)]);
+  repo.failNextGetAll = true;
+  await expectLater(
+    service.foldEntries(channelId, streamId, [entry('b', 1, 1000)]), throwsStateError);
+  await land(repo, service, [entry('a', 2, 3000)]);
+});
+
+test('a fold that throws leaves the view as it was and is not retried', () async {
+  // A materializer that throws on sequence 2 of author a, counts otherwise.
+  // land a1; land a2 (throws); land a3: state counts a1 and a3, resets == 0,
+  // and initial(isReset: false) was called once only. No wholeFold comparison.
+});
+
+test('a reset whose save throws does not fall back to the state saved before it', () async {
+  await land(repo, service, [entry('a', 1, 1000), entry('a', 2, 2000)]);
+  await repo.removeEntries(channelId, streamId, [LogEntryId(NodeId('a'), 1)]);
+  mat.failSave = true;
+  await expectLater(service.reset(channelId, streamId), throwsStateError);
+  mat.failSave = false;
+  expect(await service.getState<List<String>>(channelId, streamId), ['a2']);
+});
+
+test('a legacy cursor with nothing above it is not upgraded: an entry tying it rebuilds', () async {
+  await repo.appendAll(channelId, streamId, [entry('a', 1, 1000)]);
+  mat.persisted = (const ['a1'], Hlc(1000, 0).toString());
+  await service.getState<List<String>>(channelId, streamId);
+  await land(repo, service, [entry('d', 1, 1000)]);
+  expect(mat.resets, 1);
+});
+
 test('an order-sensitive view is right when the request lands after its approval', () async {
   // _ApprovalMaterializer: state is the set of approved ids; an entry with
   // payload [1, id] requests, [2, id] approves; an approval of an id not yet
@@ -394,41 +434,62 @@ test('an order-sensitive view is right when the request lands after its approval
 
 Add one test where the merger's flag reaches the fold, in `channel_service_stream_exclusion_test.dart` beside the harness that wires `onEntriesMerged` to `realService.foldMergedEntries` (line ~543): a `DeltaResponse` carrying one entry that ties the stream tail's timestamp and sorts after it on author is merged, and the registered materializer saw no `initial(isReset: true)`. Name: `a merged entry that ties the tail and sorts after it does not rebuild`.
 
-- [ ] **Step 2: Run** `dart test test/sync/application/materialization/materialization_resume_test.dart`. Expected: the first test FAILS on main with `['a1', 'z1', 'z1']` (the cursor followed the late entry down); "a late entry rebuilds" fails with `resets == 0`; the straddle, storage and owed tests fail; the merger test fails with one reset. The rest may pass.
+- [ ] **Step 2: Run** `dart test test/sync/application/materialization/materialization_resume_test.dart`. Expected: the first test FAILS on main at the cursor assertion (the cursor followed the late entry down to 1000); "a late entry rebuilds" fails with `resets == 0`; the straddle, storage, owed, store-read, reset and legacy tests fail; the out-of-order batch test fails on its cursor assertion; the merger test fails with one reset. The rest may pass.
 
 - [ ] **Step 3: Implement.**
 
-`MaterializerState`: add `FoldCursor? owedFrom;` with a doc line: the landing of a fold that did not commit.
+`FoldOwed` as in Interfaces, with a class doc: what a view has been asked to fold and has not committed.
+
+`MaterializerState`: add `FoldOwed owed = const OwesNothing();`.
 
 `MaterializationService.foldEntries`: drop the parameter; return at once on an empty list; sort a copy (`[...entries]..sort()`); start `_foldForState(matState, channelId, streamId, landed)` for every state before awaiting any, as today.
+
+Every run goes through one wrapper, which is where "owed until committed" lives:
+
+```
+_run(matState, owed, body):
+  before = (matState.owed, matState.isInitialized)
+  matState.owed = owed
+  try body()                       // ends in _commit, which clears owed
+  on _FoldThrew(e): put `before` back; rethrow e's cause
+  on anything else: matState.isInitialized = false; rethrow   // owed stays
+```
+
+`_FoldThrew` is a private wrapper thrown around the one loop that calls `materializer.fold`, so that a failure of the materializer's own `fold` can be told from a failure of the store, `initial` or `save`.
 
 `_foldForState`:
 
 ```
-landing = _lower(matState.owedFrom, FoldCursor.fromEntry(landed.first))
-not initialized            -> _initialize(matState, channelId, streamId, landing: landing)
-FoldResume.plan(cursor: matState.cursor, checkpoints: const [], landing: landing):
-  ResumeAtTail             -> fold `landed` onto cachedState, commit
-  ResumeAtCheckpoint       -> unreachable while capacity is zero; Task 5
-  ResumeAtStart            -> _fullRebuild(matState, channelId, streamId, landing: landing)
+owed = matState.owed.including(FoldCursor.fromEntry(landed.first))
+_run(matState, owed, () =>
+  not initialized          -> _start(matState, channelId, streamId, owed)
+  FoldResume.plan(cursor: matState.cursor, checkpoints: const [], landing: owed.position):
+    ResumeAtTail           -> fold `landed` onto cachedState, commit
+    ResumeAtCheckpoint     -> unreachable while capacity is zero; Task 5
+    ResumeAtStart          -> _fullRebuild(matState, channelId, streamId))
 ```
 
-`_lower(a, b)`: `a` when `b` is null, `b` when `a` is null, else `b` if `b.precedes(a)` else `a`.
+(An initialized view owes nothing before the call, so `owed` is `OwesFrom` there.)
 
-`_initialize` gains `{FoldCursor? landing}`. After parsing the cursor: a readable cursor that does not `precedes(landing)` (landing non-null) goes to `_fullRebuild`. The rest is today's body. `getState` calls it with `landing: current.owedFrom`.
+`_start(…, owed)`: `OwesStart` goes to `_fullRebuild`; otherwise `_initialize(…, landing: owed's position or null)`.
 
-`_fullRebuild` gains `{FoldCursor? landing}` and passes it to `_commit`.
+`_initialize` gains `{FoldCursor? landing}`. After parsing the cursor: a readable cursor that does not `precedes(landing)` (landing non-null) goes to `_fullRebuild`. Otherwise fold the store's entries after the cursor (all of them when it is null) and commit **the position of the last entry folded, or the loaded cursor when none was** (this replaces `allEntries.last`: spec, "The cursor a run commits").
 
-`_commit(matState, run, {FoldCursor? landing})`: today's body, plus: on a save that throws, set `matState.owedFrom = _lower(matState.owedFrom, landing)` beside `isInitialized = false`; on success set `owedFrom = null`. The cursor a tail run commits is the batch's last entry, which can no longer be below the old cursor because the rule only answers tail when the cursor precedes the landing. Update `_commit`'s doc and the uninitialized-branch comment in `_foldForState`: the hazard they describe is now closed by `owedFrom` for as long as the process lives.
+`getState`'s first use: `_run(current, current.owed, () => _start(current, …, current.owed))`.
+
+`reset`: `_run(matState, const OwesStart(), () => _fullRebuild(…))` for each state.
+
+`_commit(matState, run)`: today's body, plus `matState.owed = const OwesNothing()` on success. Its own catch around `save` goes: `_run` now does that for every failure. Update `_commit`'s doc and delete the long comment in `_foldForState`'s uninitialized branch: the hazard they describe is closed by `owed` for as long as the process lives.
 
 `ChannelService.foldMergedEntries` and `Coordinator._handleEntriesMerged`: stop passing the flag to the fold; the coordinator still puts it on `EntriesMerged`.
 
-Docs: on `EntriesMerged.containsOutOfOrderEntries` and above the flag in `DeltaMerger`, say it is the timestamp comparison against the stream's tail, true for a tie, reported to the application, and no longer what decides a materializer's fold.
+Docs: on `EntriesMerged.containsOutOfOrderEntries`, on `EntriesMergedCallback` (`sync_error.dart:194`) and above the flag in `DeltaMerger`, say it is the timestamp comparison against the stream's tail, true for a tie, reported to the application, and no longer what decides a materializer's fold.
 
 - [ ] **Step 4: Rewrite the tests that passed the flag,** keeping each assertion:
   - `materialization_service_test.dart` "containsOutOfOrderEntries triggers full rebuild": rename to "a late entry triggers a full rebuild"; make the third entry late (`_entry(3, ...)` uses `physicalMs` as sequence, so build it by hand with sequence 3 and `Hlc(1, 5)`... any timestamp below entry 2's); expected sum unchanged.
   - `materialization_commit_test.dart` "full rebuild: a failed save throws…": make the second entry late by giving it another author and `Hlc(500, 0)`; drop the flag in all three calls; assertions unchanged.
-  - `materialization_commit_test.dart` "out-of-order entries below the committed cursor survive…": drop the flag; rewrite the closing comment to say the landing, remembered across the failed save, is what forces the rebuild.
+  - `materialization_commit_test.dart` "out-of-order entries below the committed cursor survive…": drop the flag; rewrite the closing comment to say what the view owes, remembered across the failed save, is what forces the rebuild.
+  - Any existing test that asserts the cursor an initialisation saves and now fails does so because of the committed-cursor rule; change its expected cursor only if the entries it folded end below the store's last entry, and say so in the commit message. Anything else failing is a defect.
   - `materialization_stream_exclusion_test.dart:89` and `channel_service_stream_exclusion_test.dart:553`: drop the argument.
 
 - [ ] **Step 5: Run** `dart test test/sync/ test/coordinator/`. Expected: PASS. Then `dart test`. Expected: PASS, test count up by the new tests only.
@@ -449,9 +510,10 @@ Docs: on `EntriesMerged.containsOutOfOrderEntries` and above the flag in `DeltaM
 - Produces:
   - `class FoldCheckpoint<T> { final T state; final FoldCursor position; final int ordinal; }` (immutable; `position.isComplete` asserted).
   - `MaterializationService({required EntryRepository entryRepository, required StreamLocks locks, int checkpointCapacity = 0})`, asserting `checkpointCapacity >= 0`.
-  - `MaterializerState.checkpoints` (`List<FoldCheckpoint<T>>`, oldest first, replaced whole, never mutated in place) and `MaterializerState.ordinal` (`int`).
+  - `MaterializerState.checkpoints` (`List<FoldCheckpoint<T>>`, oldest first, replaced whole, never mutated in place), `MaterializerState.ordinal` (`int`) and `MaterializerState.rooted` (`bool`, false until a rebuild commits).
+  - `void MaterializationService.entriesRemoved(ChannelId, StreamId)`: every view of the stream drops its checkpoints and stops being rooted; state and cursor are untouched. Called from `ChannelService._removeEntriesUnlocked` (`channel_service.dart:703`), inside the stream's span, after the store's removal.
 
-- [ ] **Step 1: Write the failing tests**, service built with `checkpointCapacity: 16`, same fixtures:
+- [ ] **Step 1: Write the failing tests**, service built with `checkpointCapacity: 16`, same fixtures. A view keeps checkpoints only once it is rooted, so the group's `setUp` ends with `await service.reset(channelId, streamId);` (a rebuild over the empty stream) and zeroes `mat.resets`:
 
 ```dart
 test('a late entry folds only what lies above the checkpoint it resumes from', () async {
@@ -491,30 +553,35 @@ test('a late entry below every checkpoint rebuilds', () async {
 test('only the newest capacity checkpoints survive, and a deeper late entry rebuilds', () async {
   final small = MaterializationService(entryRepository: repo, locks: StreamLocks(), checkpointCapacity: 2);
   await small.register<List<String>>(channelId, streamId, mat);
+  await small.reset(channelId, streamId);
+  mat.resets = 0;
   for (var i = 1; i <= 16; i++) { await land(repo, small, [entry('a', i, i * 1000)]); }
   await land(repo, small, [entry('b', 1, 4500)]);      // twelve entries above it
   expect(mat.resets, 1);
   expect(await small.getState<List<String>>(channelId, streamId), await wholeFold(repo));
 });
 
-test('a late entry above a cursor loaded from storage resumes from the loaded state', () async {
-  await land(repo, service, [entry('a', 1, 1000)]);
+test('a state loaded from storage is not a checkpoint: the first late entry rebuilds, the next resumes', () async {
+  for (var i = 1; i <= 4; i++) { await land(repo, service, [entry('a', i, i * 1000)]); }
   final restarted = MaterializationService(entryRepository: repo, locks: StreamLocks(), checkpointCapacity: 16);
   await restarted.register<List<String>>(channelId, streamId, mat);
-  await land(repo, restarted, [entry('a', 2, 3000)]);
+  await land(repo, restarted, [entry('a', 5, 5000)]);
+  await land(repo, restarted, [entry('b', 1, 4500)]);   // above the loaded cursor, still a rebuild
+  expect(mat.resets, 1);
   mat.folds = 0;
-  await land(repo, restarted, [entry('b', 1, 2000)]);
-  expect(mat.resets, 0);
-  expect(mat.folds, 2);
+  await land(repo, restarted, [entry('b', 2, 4600)]);
+  expect(mat.resets, 1);
+  expect(mat.folds, lessThan(7));
   expect(await restarted.getState<List<String>>(channelId, streamId), await wholeFold(repo));
 });
 
-test('a legacy cursor loaded from storage is never a checkpoint', () async {
-  await repo.appendAll(channelId, streamId, [entry('a', 1, 1000)]);
-  mat.persisted = (const ['a1'], Hlc(1000, 0).toString());
-  await land(repo, service, [entry('a', 2, 3000)]);
-  await land(repo, service, [entry('b', 1, 1000)]);    // ties the legacy cursor
+test('entries removed without a reset leave no checkpoint behind', () async {
+  for (var i = 1; i <= 8; i++) { await land(repo, service, [entry('a', i, i * 1000)]); }
+  await repo.removeEntries(channelId, streamId, [LogEntryId(NodeId('a'), 1)]);
+  service.entriesRemoved(channelId, streamId);
+  await land(repo, service, [entry('b', 1, 7500)]);
   expect(mat.resets, 1);
+  // wholeFold is over the surviving entries; a resume from a stale checkpoint would still hold a1.
 });
 
 test('a reset leaves no checkpoint from before it', () async {
@@ -523,6 +590,16 @@ test('a reset leaves no checkpoint from before it', () async {
   await service.reset(channelId, streamId);
   await land(repo, service, [entry('b', 1, 7500)]);
   // wholeFold is over the surviving entries; a stale checkpoint would still hold a1.
+});
+
+test('a resume whose store read throws is still owed', () async {
+  // the throwing-read wrapper from Task 4; arm it for the read the resume makes
+  for (var i = 1; i <= 8; i++) { await land(repo, service, [entry('a', i, i * 1000)]); }
+  await repo.appendAll(channelId, streamId, [entry('b', 1, 6500)]);
+  repo.failNextGetAll = true;
+  await expectLater(
+    service.foldEntries(channelId, streamId, [entry('b', 1, 6500)]), throwsStateError);
+  await land(repo, service, [entry('a', 9, 9000)]);
 });
 
 test('a resume whose save throws drops its checkpoints and is still owed', () async {
@@ -542,6 +619,8 @@ test('an order-sensitive view is right when the request lands after its approval
 
 Every one of them also ends with the `wholeFold` comparison.
 
+Also one test through `ChannelService` (in `test/sync/application/channel_service_test.dart` or the nearest file with a real `MaterializationService` behind it): `compact(resetState: false)`-style removal via `removeEntries`, then a late entry, and the view equals a fold of the surviving entries.
+
 - [ ] **Step 2: Run** the file. Expected: the `with checkpoints` group FAILS (constructor parameter not defined, then `resets` above zero).
 
 - [ ] **Step 3: Implement.**
@@ -558,14 +637,16 @@ _FoldRun<T> _fold<T>(
   required int ordinal,
   required List<FoldCheckpoint<T>> carried,
   required List<LogEntry> entries,
+  required bool rooted,
 }) {
+  final capture = rooted && _checkpointCapacity > 0;
   final tail = ordinal + entries.length;
   final candidates = [...carried];
   var current = state;
   for (var i = 0; i < entries.length; i++) {
-    current = materializer.fold(current, entries[i]);
+    current = materializer.fold(current, entries[i]);   // inside the _FoldThrew guard
     final at = ordinal + i + 1;
-    if (_checkpointCapacity > 0 && at < tail && CheckpointSpacing.keeps(at, tail)) {
+    if (capture && at < tail && CheckpointSpacing.keeps(at, tail)) {
       candidates.add(FoldCheckpoint(current, FoldCursor.fromEntry(entries[i]), at));
     }
   }
@@ -579,22 +660,25 @@ _FoldRun<T> _fold<T>(
     cursor: entries.isEmpty ? cursor : FoldCursor.fromEntry(entries.last),
     ordinal: tail,
     checkpoints: [for (final c in candidates) if (kept.contains(c.ordinal)) c],
+    rooted: rooted,
   );
 }
 ```
 
-What each path hands it (`carried` is always oldest first, and every carried ordinal is below `ordinal`... except the base itself, which sits at `ordinal`):
+What each path hands it (`carried` is always oldest first):
 
-| Path | `state`, `cursor`, `ordinal` | `carried` | `entries` |
-| --- | --- | --- | --- |
-| tail | current state, cursor, `matState.ordinal` | `matState.checkpoints`, plus the current state as a checkpoint when the cursor `isComplete` | the batch |
-| checkpoint `i` | that checkpoint's state, position, ordinal | `matState.checkpoints.sublist(0, i + 1)` | the store's entries the checkpoint's position `isBefore` |
-| rebuild | `initial(isReset: true)`'s state, null, 0 | none | every entry in the store |
-| initialisation | `initial(isReset: false)`'s state, cursor, 0 | the loaded state as a checkpoint at ordinal 0 when its cursor `isComplete` | the store's entries after the cursor (all when it is null) |
+| Path | `state`, `cursor`, `ordinal` | `carried` | `entries` | `rooted` |
+| --- | --- | --- | --- | --- |
+| tail | current state, cursor, `matState.ordinal` | when rooted: `matState.checkpoints`, plus the current state as a checkpoint when the cursor is not null; otherwise none | the batch | `matState.rooted` |
+| checkpoint `i` | that checkpoint's state, position, ordinal | `matState.checkpoints.sublist(0, i + 1)` | the store's entries the checkpoint's position `isBefore` | true |
+| rebuild | `initial(isReset: true)`'s state, null, 0 | none | every entry in the store | true |
+| initialisation | `initial(isReset: false)`'s state, cursor, 0 | none | the store's entries after the cursor (all when it is null) | false |
 
-Initialisation keeps today's committed cursor: the store's last entry when the store is not empty, otherwise the loaded cursor.
+A view that is not rooted has no checkpoints, so the rule answers tail or start for it and never a checkpoint.
 
-`_commit` replaces `cursor`, `cachedState`, `ordinal` and `checkpoints` together on success, and on a save that throws also sets `checkpoints = const []`.
+`entriesRemoved`: for each state of the stream, `checkpoints = const []` and `rooted = false`.
+
+`_commit` replaces `cursor`, `cachedState`, `ordinal`, `checkpoints` and `rooted` together on success. `_run`'s failure branch also sets `checkpoints = const []` and `rooted = false`.
 
 `_foldForState`'s `ResumeAtCheckpoint` branch is now live and passes `[for (final c in matState.checkpoints) c.position]` to the rule.
 
@@ -615,7 +699,7 @@ Initialisation keeps today's committed cursor: the store's last entry when the s
 - Consumes: `MaterializationService(checkpointCapacity:)` (Task 5).
 - Produces: `final int CoordinatorConfig.foldCheckpoints` (default `0`, asserted `>= 0`).
 
-- [ ] **Step 1: Write the failing tests:** `CoordinatorConfig.defaults.foldCheckpoints == 0`; `CoordinatorConfig(foldCheckpoints: -1)` throws an `AssertionError`; and through a coordinator built with `CoordinatorConfig(foldCheckpoints: 16)`: register a recording materializer on a stream, append sixteen local entries, then deliver one late entry through the in-memory message port from a second coordinator (or, where the file already has a helper for a merged entry, that), and expect the materializer saw no `initial(isReset: true)`. With the default config the same sequence sees one.
+- [ ] **Step 1: Write the failing tests:** `CoordinatorConfig.defaults.foldCheckpoints == 0`; `CoordinatorConfig(foldCheckpoints: -1)` throws an `AssertionError`; and through a coordinator built with `CoordinatorConfig(foldCheckpoints: 16)`: register a recording materializer on a stream, append sixteen local entries, then deliver one late entry through the in-memory message port from a second coordinator (or, where the file already has a helper for a merged entry, that), and expect the materializer saw no `initial(isReset: true)` after the rooting one. With the default config the same sequence sees one more. Two things the sequence needs: the view is rooted first (call the stream's `resetState` once before the appends), and the late entry's timestamp lies above the eighth local entry's and below the sixteenth's (at tail 16 the checkpoints are at ordinals 8, 12, 14, 15, so anything below the eighth rebuilds).
 
 - [ ] **Step 2: Run** the two files. Expected: FAIL, field not defined.
 
@@ -657,5 +741,5 @@ Expected: no formatting changes, no analysis issues, every test passing.
 
 ## Self-review notes
 
-- Spec coverage: vocabulary and the move (Task 1); the resume rule (2); the spacing rule (3); folding what landed, the commit and `owedFrom`, the flag's retirement (4); what a view keeps and the capture table (5); who gets checkpoints (6); the far-future case (5, test 3); documentation (7). "Reading the entries after a position" on Dart is the `getAll` filter in Task 5's table. The Kotlin half is its own plan in gossip-kt.
+- Spec coverage: vocabulary and the move (Task 1); the resume rule (2); the spacing rule (3); folding what landed, the commit, what a view owes, the committed-cursor rule, the flag's retirement (4); what a view keeps, rooted views, removal and the capture table (5); who gets checkpoints (6); the far-future case (5, test 3); documentation (7). "Reading the entries after a position" on Dart is the `getAll` filter in Task 5's table. The Kotlin half is its own plan in gossip-kt.
 - The merger still computes its flag; no task touches `DeltaMerger`'s logic or `EntryRepository`.
